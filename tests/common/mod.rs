@@ -139,7 +139,7 @@ pub fn file_entry(path: &str, bytes: &[u8]) -> Value {
 pub fn config(dir: &std::path::Path, sha: &str) -> Config {
     Config {
         fonts_dir: dir.to_path_buf(),
-        repo: "aiongg/craft-font-index".into(),
+        repo: "storytold/craft-font-index".into(),
         commit: COMMIT.into(),
         sources_sha256: sha.into(),
         tuning: Tuning::default(),

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const DEFAULT_INDEX_REPO: &str = "aiongg/craft-font-index";
+pub const DEFAULT_INDEX_REPO: &str = "storytold/craft-font-index";
 const WORKERS: usize = 4;
 const LOG_EVERY: usize = 100;
 const MAX_SOURCES_BYTES: u64 = 1 << 20;
@@ -767,10 +767,10 @@ mod tests {
             cfg.pin().file_urls("ofl/a b/X.ttf"),
             [
                 format!(
-                    "https://cdn.jsdelivr.net/gh/aiongg/craft-font-index@{COMMIT}/ofl/a%20b/X.ttf"
+                    "https://cdn.jsdelivr.net/gh/storytold/craft-font-index@{COMMIT}/ofl/a%20b/X.ttf"
                 ),
                 format!(
-                    "https://raw.githubusercontent.com/aiongg/craft-font-index/{COMMIT}/ofl/a%20b/X.ttf"
+                    "https://raw.githubusercontent.com/storytold/craft-font-index/{COMMIT}/ofl/a%20b/X.ttf"
                 ),
             ]
         );

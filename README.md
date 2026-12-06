@@ -58,7 +58,7 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FONTS_DIR` | required | The store and the generations. Must be writable. |
-| `INDEX_REPO` | `aiongg/craft-font-index` | Index repository, `owner/name`. |
+| `INDEX_REPO` | `storytold/craft-font-index` | Index repository, `owner/name`. |
 | `INDEX_COMMIT` | required | 40 lowercase hex digits. |
 | `INDEX_SHA256` | required | sha256 of `sources.json` at that commit, 64 lowercase hex digits. |
 | `SYNC_THREADS` | available parallelism, at most 4 | Workers. |
