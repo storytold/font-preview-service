@@ -17,7 +17,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderValue;
 use cache::Lru;
-use limit::RateLimiter;
+use limit::{PerClient, RateLimiter};
 use metrics::{Metrics, Summary, inc};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,6 +117,8 @@ pub struct App {
     br_thread: BrThread,
     limiter: RateLimiter,
     gate: Gate,
+    /// Each client's share of the gate's places.
+    per_client: PerClient,
     /// `/v1/files` downloads in flight.
     downloads: Gate,
     metrics: Metrics,
@@ -138,6 +140,10 @@ impl App {
             br_thread: BrThread::spawn()?,
             limiter: RateLimiter::new(config.rate_per_s, config.burst),
             gate: Gate::new(config.concurrency, config.queue),
+            // Off with the per-client limit (ONDEMAND_RATE=0).
+            per_client: PerClient::new(
+                (config.rate_per_s > 0.0).then_some(config.concurrency + config.queue),
+            ),
             downloads: Gate::new(config.files_concurrency, config.files_queue),
             metrics: Metrics::default(),
             stopping: AtomicBool::new(false),

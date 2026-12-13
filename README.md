@@ -96,7 +96,7 @@ Server variables:
 | `ONDEMAND_RATE` | `50` | Per-IP token refill per second on on-demand routes; `0` turns the limit off. |
 | `ONDEMAND_BURST` | `200` | Per-IP bucket size. |
 | `ONDEMAND_CONCURRENCY` | available parallelism | Subsets computed at once. |
-| `ONDEMAND_QUEUE` | 4 × concurrency | Requests that may wait for a slot; beyond it, 503. |
+| `ONDEMAND_QUEUE` | 4 × concurrency | Requests that may wait for a slot; beyond it, 503. One client (as `ONDEMAND_RATE` counts them) holds at most half of the slots and queue together; beyond that, 429. |
 | `FACE_CACHE` | `500` | Font files the subsetter keeps in memory. |
 | `FACE_CACHE_MB` | `256` | Summed size of those font files. |
 | `RESPONSE_CACHE_MB` | `256` | On-demand results. |
