@@ -140,9 +140,10 @@ impl App {
             br_thread: BrThread::spawn()?,
             limiter: RateLimiter::new(config.rate_per_s, config.burst),
             gate: Gate::new(config.concurrency, config.queue),
-            // Off with the per-client limit (ONDEMAND_RATE=0).
+            // Off with the per-client limit (ONDEMAND_RATE=0). Saturating: a queue as large as
+            // usize::MAX leaves a share as good as unlimited.
             per_client: PerClient::new(
-                (config.rate_per_s > 0.0).then_some(config.concurrency + config.queue),
+                (config.rate_per_s > 0.0).then(|| config.concurrency.saturating_add(config.queue)),
             ),
             downloads: Gate::new(config.files_concurrency, config.files_queue),
             metrics: Metrics::default(),

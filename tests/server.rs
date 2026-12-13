@@ -302,6 +302,16 @@ async fn on_demand_limits_answer_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_subset_queue_up_to_usize_max_starts() {
+    for rate in [0.0, 50.0] {
+        let mut cfg = Config::new(volume());
+        cfg.rate_per_s = rate;
+        cfg.queue = usize::MAX;
+        assert!(App::new(cfg).is_ok(), "ONDEMAND_RATE={rate}");
+    }
+}
+
+#[tokio::test]
 async fn one_client_cannot_fill_the_subset_queue() {
     let mut cfg = Config::new(volume());
     cfg.concurrency = 1;
