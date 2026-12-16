@@ -2,11 +2,11 @@
 
 # The build stage compiles HarfBuzz (C++), so its image needs g++. The binary links only
 # glibc and libgcc_s; the runtime image must have a glibc at least as new as the build image's.
-ARG BUILD_IMAGE=rust:1-bookworm
-ARG RUNTIME_IMAGE=dhi.io/rust:1
+ARG BUILD_IMAGE=dhi.io/rust:1.100.1-debian13-dev@sha256:72a5ddba2c2266242d11ba4d7e44896ab85e70bdf5b609a8e06115ab99aabf3c
+ARG RUNTIME_IMAGE=dhi.io/rust:1.100.1-debian13@sha256:151903eb8c8ba87b298c894bdcf5aadf845506d8b2d0174fbb1fc440eef7f662
 
 ################################################################################
-# Build stage: Rust toolchain with g++.
+# Build stage: Docker Hardened Rust -dev image (Rust toolchain with g++).
 FROM ${BUILD_IMAGE} AS build
 WORKDIR /build
 

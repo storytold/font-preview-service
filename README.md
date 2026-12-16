@@ -13,7 +13,7 @@ Published to GitHub Packages as `ghcr.io/storytold/font-preview-service`, with a
 `docker.io/storytold/font-preview-service`.
 
 - Built for `linux/amd64` and `linux/arm64`, each on a native Ubuntu 26.04 runner, then merged into one multi-arch manifest.
-- Builds on the [Docker Hardened Images](https://docs.docker.com/dhi/) Rust images (`dhi.io/rust`). The runtime stage runs as a nonroot user (uid 65532).
+- Builds on the [Docker Hardened Images](https://docs.docker.com/dhi/) Rust images (`dhi.io/rust`, `-dev` variant for the build stage), pinned by digest. The runtime stage runs as a nonroot user (uid 65532).
 - A single `ENTRYPOINT` runs the binary. Pass configuration through environment variables, not arguments.
 
 Tags:
@@ -189,6 +189,7 @@ for the same reason.
 | Workflow | Runs on | Does |
 | --- | --- | --- |
 | `docker-publish.yml` | push to `main`, `v*` tags, manual | Fetches fonts, builds both architectures, pushes the multi-arch image to GHCR and Docker Hub. |
+| `docker-build.yml` | same-repo pull requests that touch the `Dockerfile` | Builds the image for `linux/amd64` with empty font directories; pushes nothing. |
 | `sonar.yml` | push to `main`, same-repo pull requests | Runs the shared SonarCloud scan from [`storytold/craft-common-actions`](https://github.com/storytold/craft-common-actions). |
 
 Required secrets: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (for pulling Docker Hardened base images from `dhi.io` and pushing to Docker Hub), `SONAR_TOKEN` (or org-wide `SONAR_CLOUD_PAT`), plus the built-in `GITHUB_TOKEN` for GHCR.

@@ -94,9 +94,11 @@ The Dockerfile takes the base images as build arguments:
 
 | Argument | Default | Notes |
 |---|---|---|
-| `BUILD_IMAGE` | `rust:1-bookworm` | Needs g++: the build compiles HarfBuzz (C++). |
-| `RUNTIME_IMAGE` | `dhi.io/rust:1` | Needs glibc at least as new as the build image's (Debian 12 here) and libgcc_s. `gcr.io/distroless/cc-debian12:nonroot` works for test builds. |
+| `BUILD_IMAGE` | `dhi.io/rust:1.100.1-debian13-dev@sha256:…` | Needs g++: the build compiles HarfBuzz (C++). |
+| `RUNTIME_IMAGE` | `dhi.io/rust:1.100.1-debian13@sha256:…` | Needs glibc at least as new as the build image's (Debian 13 here) and libgcc_s. `gcr.io/distroless/cc-debian13:nonroot` works for test builds. |
+
+Both defaults are pinned by digest in the `Dockerfile` and are the same Rust release; bump them together. Pulling them needs `docker login dhi.io`.
 
 ```sh
-docker build --build-arg RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot -t font-preview-service:test .
+docker build --build-arg RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot -t font-preview-service:test .
 ```

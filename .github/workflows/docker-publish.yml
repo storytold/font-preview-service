@@ -26,7 +26,7 @@ jobs:
       images: |
         ghcr.io/storytold/font-preview-service
         docker.io/storytold/font-preview-service
-      # The runtime image is a Docker Hardened Image, which needs a Docker Hub login.
+      # Both base images are Docker Hardened Images, which need a Docker Hub login.
       dhi-login: true
       timeout-minutes: 60
       # Fonts are not stored in this repo; the build context is assembled here so
