@@ -115,7 +115,7 @@ fn sync_reports_a_file_no_mirror_has() {
 }
 
 #[test]
-fn a_failed_fetch_run_leaves_current_unchanged() {
+fn a_file_that_cannot_be_fetched_is_left_out_of_the_new_generation() {
     let fx = fixture();
     let port = serve(fx.server.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -123,8 +123,8 @@ fn a_failed_fetch_run_leaves_current_unchanged() {
     run(&cfg, &Local(port), &|_| {}).unwrap();
     let store = Store::new(dir.path());
     let before = store.current_generation().unwrap();
-    let good = std::fs::read(store.current_manifest_path()).unwrap();
 
+    // The volume lost BBH Bartle and no mirror has it any more.
     let mut broken = fixture();
     Arc::get_mut(&mut broken.server)
         .unwrap()
@@ -139,14 +139,19 @@ fn a_failed_fetch_run_leaves_current_unchanged() {
     )
     .unwrap();
     assert_eq!(m.totals.failed, 1);
-    assert!(m.generation.is_none() && m.precompute.is_none());
-    assert_eq!(store.current_generation().unwrap(), before);
-    assert_eq!(std::fs::read(store.current_manifest_path()).unwrap(), good);
-    assert!(
-        !store.generation_dir(&format!("gen-{}-2", COMMIT)).exists(),
-        "no generation is built"
-    );
-    let failed: Value =
-        serde_json::from_slice(&std::fs::read(store.failed_manifest_path()).unwrap()).unwrap();
-    assert_eq!(failed["totals"]["failed"], 1);
+    assert!(!m.succeeded(), "the failure is still reported");
+    let name = m.generation.expect("the rest is built");
+    assert_ne!(name, before);
+    assert_eq!(store.current_generation().unwrap(), name);
+    let faces: Value = serde_json::from_slice(
+        &std::fs::read(store.generation_dir(&name).join("faces.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(faces["faces"].get(sha256_hex(ABEEZEE)).is_some());
+    assert!(faces["faces"].get(sha256_hex(BARTLE)).is_none());
+    let on_disk: Value = serde_json::from_slice(
+        &std::fs::read(store.generation_dir(&name).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(on_disk["totals"]["failed"], 1);
 }

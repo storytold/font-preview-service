@@ -28,17 +28,13 @@ pub struct Sample {
 pub struct Family {
     #[serde(default)]
     pub family: String,
-    /// `OFL`, `APACHE2` or `UFL`.
+    /// `OFL`, `APACHE2`, `UFL` or, from format 1.3, another value (`MIT`, `CC0`).
     #[serde(default)]
     pub license: String,
     #[serde(default)]
     pub reserved_names: Vec<String>,
     #[serde(default)]
     pub sample_script: Option<String>,
-    /// A notice file the licence requires beside it (Apache 2.0 `NOTICE`), mirrored like the
-    /// licence.
-    #[serde(default)]
-    pub notice_file: Option<craft_font_store::LicenseFile>,
     #[serde(default)]
     pub files: Vec<File>,
 }

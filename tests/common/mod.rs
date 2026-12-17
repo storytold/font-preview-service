@@ -58,7 +58,7 @@ async fn handle(
 pub struct Local(pub u16);
 
 impl Fetch for Local {
-    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>, String> {
+    fn get_to(&self, url: &str, max: u64, sink: &mut dyn Write) -> Result<(), String> {
         let local = if let Some(rest) = url.strip_prefix("https://cdn.jsdelivr.net/gh/") {
             let after_at = rest.split_once('@').ok_or("bad jsdelivr url")?.1;
             format!(
@@ -68,17 +68,27 @@ impl Fetch for Local {
         } else if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
             let mut parts = rest.splitn(4, '/');
             format!("raw/{}", parts.nth(3).ok_or("bad raw url")?)
+        } else if let Some(rest) = url.strip_prefix("https://github.com/") {
+            format!("gh/{rest}")
         } else {
             return Err(format!("unexpected host in {url}"));
         };
         let mut resp = ureq::get(&format!("http://127.0.0.1:{}/{local}", self.0))
             .call()
-            .map_err(|e| e.to_string())?;
-        resp.body_mut()
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+                other => other.to_string(),
+            })?;
+        let body = resp
+            .body_mut()
             .with_config()
             .limit(max + 1)
             .read_to_vec()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if body.len() as u64 > max {
+            return Err(format!("larger than {max} bytes"));
+        }
+        sink.write_all(&body).map_err(|e| e.to_string())
     }
 }
 
@@ -142,6 +152,9 @@ pub fn config(dir: &std::path::Path, sha: &str) -> Config {
         repo: "storytold/craft-font-index".into(),
         commit: COMMIT.into(),
         sources_sha256: sha.into(),
+        service_url: "https://fonts.artcraft.build".into(),
+        removed_repo: "storytold/craft-font-mirror".into(),
+        removed_ref: "main".into(),
         tuning: Tuning::default(),
     }
 }

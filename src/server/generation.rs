@@ -15,6 +15,8 @@ pub struct Generation {
     pub dir: PathBuf,
     pub faces: HashMap<String, Face>,
     pub licences: HashSet<String>,
+    /// The sha256 of every file the mirror took down: `410`, never `404`.
+    pub removed: HashSet<String>,
     /// The `/v1/manifest.json` body.
     pub manifest: Bytes,
 }
@@ -78,6 +80,13 @@ pub fn load(store: &Store, name: &str, limits: &Limits) -> Result<Generation, St
             faces::VERSION
         ));
     }
+    // A generation from before takedowns has no list.
+    let removed = match std::fs::read(dir.join(crate::removed::FILE)) {
+        Ok(bytes) => crate::removed::parse(&bytes)
+            .map_err(|e| format!("{name}/{}: {e}", crate::removed::FILE))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(format!("reading {name}/{}: {e}", crate::removed::FILE)),
+    };
     let samples: Vec<Arc<str>> = record
         .samples
         .iter()
@@ -138,6 +147,7 @@ pub fn load(store: &Store, name: &str, limits: &Limits) -> Result<Generation, St
         dir,
         faces: out,
         licences: record.licences.into_iter().collect(),
+        removed: removed.into_iter().collect(),
         manifest: Bytes::from(serde_json::to_vec(&manifest).map_err(|e| e.to_string())?),
     })
 }

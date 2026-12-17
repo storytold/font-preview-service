@@ -303,7 +303,15 @@ fn licence(license: &str, reserved_names: &[String]) -> Result<Licence, String> 
         }),
         "UFL" => Ok(Licence::Ufl),
         "APACHE2" => Ok(Licence::Apache),
-        other => Err(format!("unknown licence `{other}`")),
+        // Index format 1.3 adds MIT, CC0, CC-BY, BITSTREAM-VERA, DEJAVU and whatever else the
+        // mirror accepted. A subset is always renamed `FPS <n>`, which every one of them allows.
+        "BITSTREAM-VERA" | "DEJAVU" => Ok(Licence::Permissive {
+            reserved_names: vec!["Bitstream".into(), "Vera".into()],
+        }),
+        "" => Err("the face has no licence".into()),
+        _ => Ok(Licence::Permissive {
+            reserved_names: Vec::new(),
+        }),
     }
 }
 

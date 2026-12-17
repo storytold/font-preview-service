@@ -6,6 +6,7 @@
 //! <root>/gen-<index commit>-<n>/manifest.json       a clean sync's manifest and precompute report
 //! <root>/gen-<index commit>-<n>/static/<sha256>/<inst>.woff2
 //!                                                    static subsets (`sample`, `ascii`, `var`)
+//! <root>/gen-<index commit>-<n>/removed.json        sha256 of every file the mirror took down
 //! <root>/current -> gen-<index commit>-<n>           the generation servers read
 //! <root>/manifest.failed.json                        report of the last sync with fetch failures
 //! ```
@@ -13,9 +14,9 @@
 //! `sync` keeps the two generations before the new one, since servers may still read the previous
 //! one until they reload, and removes the others.
 
-use craft_font_store::sha256_hex;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST: &str = "manifest.json";
@@ -198,7 +199,9 @@ impl Store {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.ends_with(".tmp")
-                    && (name == ".current.tmp" || name.starts_with("manifest"))
+                    && (name == ".current.tmp"
+                        || name.starts_with("manifest")
+                        || name.starts_with(".archive-"))
                     && entry.file_type().is_ok_and(|t| !t.is_dir())
                 {
                     let _ = fs::remove_file(entry.path());
@@ -236,7 +239,52 @@ impl Store {
             Ok(m) if m.is_file() && m.len() == size => {}
             _ => return false,
         }
-        fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == sha256)
+        sha256_file(&path).is_ok_and(|actual| actual == sha256)
+    }
+
+    /// Removes the blob of either kind with this sha256. Returns whether one existed.
+    pub fn remove(&self, sha256: &str) -> io::Result<bool> {
+        let mut found = false;
+        for kind in [Kind::File, Kind::Licence] {
+            match fs::remove_file(self.path(kind, sha256)) {
+                Ok(()) => found = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Stores a blob that `fill` writes: to a temporary name in its directory, synced and renamed
+    /// into place only when `fill` returns `Ok`. `fill` may write several times (one per URL
+    /// tried): it gets the file to truncate and rewind. It must check size and sha256 itself.
+    pub fn put_with(
+        &self,
+        kind: Kind,
+        sha256: &str,
+        fill: impl FnOnce(&mut fs::File) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = self.path(kind, sha256);
+        let dir = path.parent().ok_or("no parent directory")?;
+        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        let tmp = dir.join(format!(".{sha256}.{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut file = fs::File::create(&tmp).map_err(|e| format!("writing failed: {e}"))?;
+            fill(&mut file)?;
+            file.sync_all()
+                .and_then(|()| fs::rename(&tmp, &path))
+                .map_err(|e| format!("writing failed: {e}"))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// A scratch file for one archive download, in the root, which `remove_stale_tmp` clears.
+    pub fn archive_tmp(&self, sha256: &str) -> PathBuf {
+        self.root
+            .join(format!(".archive-{sha256}.{}.tmp", std::process::id()))
     }
 
     /// Writes the blob to a temporary name in its directory, then renames it into place.
@@ -255,6 +303,59 @@ impl Store {
     }
 }
 
+/// The sha256 of the file at `path`, read in chunks.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex(&hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A writer that counts and hashes what passes through it to `inner`.
+pub struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    /// The bytes written and their sha256.
+    pub fn finish(self) -> (u64, String) {
+        (self.len, hex(&self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create(path)?;
     f.write_all(bytes)?;
@@ -264,6 +365,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_font_store::sha256_hex;
 
     #[test]
     fn layout_uses_the_first_two_hex_digits() {

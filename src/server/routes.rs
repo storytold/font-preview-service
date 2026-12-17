@@ -96,6 +96,10 @@ fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not found\n")
 }
 
+fn gone() -> Response {
+    error(StatusCode::GONE, "gone: the mirror took this file down\n")
+}
+
 fn busy() -> Response {
     let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "busy\n");
     r.headers_mut()
@@ -295,6 +299,9 @@ async fn face(app: Arc<App>, sha: String, inst: String, want: Want, req: Parts) 
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if generation.removed.contains(&sha) {
+        return gone();
+    }
     let Some(face) = generation.faces.get(&sha) else {
         return not_found();
     };
@@ -443,6 +450,9 @@ async fn licence(State(app): AppState, Path(sha): Path<String>, req: Parts) -> R
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if generation.removed.contains(&sha) {
+        return gone();
+    }
     if !generation.licences.contains(&sha) {
         return not_found();
     }
@@ -499,6 +509,9 @@ async fn file(State(app): AppState, Path(sha): Path<String>, req: Parts) -> Resp
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if generation.removed.contains(&sha) {
+        return gone();
+    }
     let Some(size) = generation.faces.get(&sha).map(|face| face.size) else {
         return not_found();
     };
@@ -576,6 +589,8 @@ async fn send_file(app: &App, sha: &str, etag: String, headers: &HeaderMap) -> R
                 .insert(header::CONTENT_LENGTH, len.into());
             response
         }
+        // Taken down by a sync whose generation this server has not loaded yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => not_found(),
         Err(e) => {
             eprintln!("reading file {sha}: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "read failed\n")

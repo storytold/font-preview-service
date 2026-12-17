@@ -33,9 +33,10 @@ The binary never reads the font sets baked into the image. It serves whatever
 $FONTS_DIR/
   current -> gen-<index commit>-<n>   symlink, switched atomically
   files/<sha256>                      every font the index lists
-  licences/<sha256>                   their licence and notice files
+  licences/<sha256>                   their licence, notice and extra files (FONTLOG, AUTHORS)
   gen-.../static/<sha256>/<inst>.woff2  precomputed subsets
   gen-.../faces.json                    what the server loads
+  gen-.../removed.json                  sha256 of the files the mirror took down
   gen-.../manifest.json                 how the generation was built
 ```
 
@@ -61,6 +62,9 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 | `INDEX_REPO` | `storytold/craft-font-index` | Index repository, `owner/name`. |
 | `INDEX_COMMIT` | required | 40 lowercase hex digits. |
 | `INDEX_SHA256` | required | sha256 of `sources.json` at that commit, 64 lowercase hex digits. |
+| `SERVICE_URL` | `https://fonts.artcraft.build` | The service's own address. URL templates that start with it are skipped: the sync is filling the store they would read. |
+| `REMOVED_REPO` | `storytold/craft-font-mirror` | Repository whose `removed.json` lists the files taken down, `owner/name`. |
+| `REMOVED_REF` | `main` | Branch, tag or commit of that file. |
 | `SYNC_THREADS` | available parallelism, at most 4 | Workers. |
 | `SYNC_MEMORY_MB` | `512` | Summed size of the font files being subset at once. |
 | `SYNC_MAX_FAILED_PERCENT` | `1` | Above this share of faces whose subset failed, the run keeps `current` and exits non-zero. |
@@ -68,7 +72,28 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 
 Behaviour worth knowing:
 
-- **The index must be format 1.2.** Format 1.1 has no `samples` table, so every
+- **Format 1.3 (the ArtCraft Fonts index).** A file may come from a URL template
+  (entry, family or source level) or, for a release's zip, from `archive`. The sync
+  downloads each archive once, checks its sha256 (and size when the index gives
+  it), reads only the members the index lists, and refuses links, folders, paths
+  outside the archive, repeated names and members over their size. Archives are
+  capped at 256 MiB and handled one at a time. Every file is checked against its
+  size and sha256 before it is stored. Fonts stream to disk: memory does not
+  grow with file size.
+- **One bad index or file does not stop the run.** A file that cannot be had or
+  whose bytes differ from the index is not stored and is left out of the
+  generation; an index that cannot be read is skipped. Both are listed in
+  `failures` and the run exits 1. The exception is an index of a source the
+  current generation serves: its failure keeps `current`, so a network error
+  cannot take that source out.
+- **Takedowns.** Each run reads `removed.json` (a JSON array of sha256) from the
+  mirror repository, deletes those blobs, leaves them out of the generation and
+  stores the list in it. The server answers `410` for them on `/v1/files`,
+  `/v1/licences` and `/v1/faces`. A mirror with no `removed.json` has no removals;
+  one that cannot be read leaves the current generation's list in force and adds
+  a warning to the manifest.
+
+- **The index must be format 1.2 or newer.** Format 1.1 has no `samples` table, so every
   `sample` and `var` subset fails with *"the index gives no sample text"* and the
   run refuses to switch `current`. The server reads the extra 1.2 fields through
   its own view; do not pin an older commit to "fix" a failure.
