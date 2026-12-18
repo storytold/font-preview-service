@@ -825,7 +825,7 @@ fn unpack_group(
     };
     let wanted: Vec<(&str, u64)> = members
         .iter()
-        .filter_map(|(job, _)| Some((job.archive.as_ref()?.member.as_str(), job.size)))
+        .filter_map(|(job, _)| Some((job.archive.as_ref()?.member.as_str(), max_bytes(job))))
         .collect();
     let mut outcomes: Vec<Result<(), String>> = members.iter().map(|_| Ok(())).collect();
     let unpacked = archive::unpack(&bytes, &wanted, &mut |n, got| {
@@ -925,7 +925,11 @@ fn read_removed(
         Ok(None) => keep("the mirror has none any more".into()),
         Err(e) => keep(format!("could not be read ({e})")),
     };
-    if list != previous {
+    // Compared with the volume's own file: the fallback also holds the generation's list.
+    let on_volume = std::fs::read(store.removed_path())
+        .ok()
+        .and_then(|bytes| removed::parse(&bytes).ok());
+    if on_volume.as_ref() != Some(&list) && !(on_volume.is_none() && list.is_empty()) {
         write_json(&store.removed_path(), &list, false)?;
     }
     Ok(list)

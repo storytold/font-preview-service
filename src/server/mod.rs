@@ -108,7 +108,8 @@ pub struct App {
     /// changes without one being switched.
     removed: RwLock<Arc<std::collections::HashSet<String>>>,
     last_error: Mutex<Option<String>>,
-    /// Serialises reloads so an older load finishing last cannot replace a newer generation.
+    /// Serialises reloads (`reload` holds it) so an older load finishing last cannot replace a
+    /// newer generation or takedown list.
     reload_lock: Mutex<()>,
     /// Font files for the subsetter.
     faces: Lru<Bytes>,
@@ -180,8 +181,14 @@ impl App {
     /// Returns whether it switched. On failure the loaded generation stays; the error is logged
     /// when it differs from the previous one.
     pub fn reload(&self) -> Result<bool, String> {
+        // One reload at a time, the takedown list included: an older read must not install last.
+        let serial = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_removed();
         let result = self.try_reload();
+        drop(serial);
         let mut last = self
             .last_error
             .lock()
@@ -230,10 +237,6 @@ impl App {
     }
 
     fn try_reload(&self) -> Result<bool, String> {
-        let _serial = self
-            .reload_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = self.store.current_generation().ok_or_else(|| {
             format!(
                 "{} is not a symlink to a generation",
