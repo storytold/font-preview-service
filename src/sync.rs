@@ -53,7 +53,8 @@ impl HttpFetch {
             // The largest file is 88 MB.
             .timeout_global(Some(std::time::Duration::from_secs(600)))
             .max_redirects(3)
-            .http_status_as_error(true)
+            // The status is read here, so a 429 or 5xx can be retried with its Retry-After.
+            .http_status_as_error(false)
             .build();
         Self(ureq::Agent::new_with_config(config))
     }
@@ -65,6 +66,48 @@ impl Default for HttpFetch {
     }
 }
 
+/// How many times a request is tried, and the longest wait between tries.
+const TRIES: u32 = 3;
+const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a response status is worth another try, and how long to wait first: the server's
+/// `Retry-After` seconds when it gives them, else 1, 2, 4 seconds, never over [`MAX_WAIT`].
+fn retry_wait(status: u16, retry_after: Option<&str>, attempt: u32) -> Option<std::time::Duration> {
+    if status != 429 && !(500..600).contains(&status) {
+        return None;
+    }
+    let secs = retry_after
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1 << attempt.min(5));
+    Some(std::time::Duration::from_secs(secs).min(MAX_WAIT))
+}
+
+impl HttpFetch {
+    /// The response to a GET of `url`; an HTTP error status is an `Err` after the retries.
+    fn call_with_retries(
+        &self,
+        url: &str,
+        describe: &dyn Fn(ureq::Error) -> String,
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        for attempt in 0..TRIES {
+            let response = self.0.get(url).call().map_err(describe)?;
+            let status = response.status().as_u16();
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            match retry_wait(status, after, attempt) {
+                Some(wait) if attempt + 1 < TRIES => std::thread::sleep(wait),
+                _ => return Err(format!("HTTP {status}")),
+            }
+        }
+        Err("no attempt was made".into())
+    }
+}
+
 impl Fetch for HttpFetch {
     fn get_to(&self, url: &str, max: u64, sink: &mut dyn Write) -> Result<(), String> {
         let describe = |e: ureq::Error| match e {
@@ -72,7 +115,7 @@ impl Fetch for HttpFetch {
             ureq::Error::Timeout(_) => "timed out".to_string(),
             other => other.to_string(),
         };
-        let mut response = self.0.get(url).call().map_err(describe)?;
+        let mut response = self.call_with_retries(url, &describe)?;
         let too_large = || format!("the response is larger than {max} bytes");
         if response.body().content_length().is_some_and(|n| n > max) {
             return Err(too_large());
@@ -865,7 +908,16 @@ fn read_removed(
         previous.clone()
     };
     let list = match removed::fetch(fetch, &urls) {
-        Ok(Some(list)) => list,
+        Ok(Some(found)) if found.authoritative => found.list,
+        Ok(Some(found)) => {
+            // A CDN copy can be hours old: it may add entries, never lift one.
+            let mut list = found.list;
+            list.extend(previous.iter().cloned());
+            log(
+                "WARNING removed.json: read from the CDN copy, merged with the list already in force",
+            );
+            list
+        }
         Ok(None) if previous.is_empty() => {
             log("removed.json: the mirror has none");
             return Ok(BTreeSet::new());
@@ -919,7 +971,7 @@ pub fn run(
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Manifest, String> {
     let store = Store::new(&cfg.fonts_dir);
-    let _lock = lock(&store)?;
+    let _lock = lock(&store, log)?;
     store.remove_stale_tmp();
     for problem in store.remove_incomplete_generations() {
         log(&format!("WARNING {problem}"));
@@ -972,10 +1024,16 @@ pub fn run(
     }
     let jobs = jobs.jobs;
     let found = run_jobs(&jobs, &store, fetch, cfg.tuning.verify, log);
-    // A file the run could not store, or that was taken down, has no face in the generation.
-    faces.retain(|f| {
-        !found.missing.contains(&(Kind::File, f.sha256.clone())) && !removed.contains(&f.sha256)
-    });
+    // Only a file the run holds has a face in the generation: not one it could not store, one that
+    // was taken down, or one the index reader left out (a file name the store can't write).
+    let held: HashSet<&str> = jobs
+        .iter()
+        .filter(|j| {
+            j.kind == Kind::File && !found.missing.contains(&(Kind::File, j.sha256.clone()))
+        })
+        .map(|j| j.sha256.as_str())
+        .collect();
+    faces.retain(|f| held.contains(f.sha256.as_str()));
     let licences: BTreeSet<String> = jobs
         .iter()
         .filter(|j| j.kind == Kind::Licence && !found.missing.contains(&(j.kind, j.sha256.clone())))
@@ -1054,11 +1112,7 @@ fn build_or_refuse(
         None
     };
     if let Some(reason) = refusal {
-        log(&format!(
-            "{reason}: no new generation; `current` is unchanged"
-        ));
-        manifest.refused_switch = Some(reason);
-        return write_json(&store.failed_manifest_path(), manifest, true);
+        return refuse(store, manifest, reason, log);
     }
     if !tuning.force
         && let Some(name) = unchanged_generation(store, manifest, build)
@@ -1069,7 +1123,33 @@ fn build_or_refuse(
         store.remove_failed_manifest();
         return Ok(());
     }
+    // Many files failing at once is an outage or a bad pin, not a few bad files: keep what is
+    // served rather than publish a generation that lacks them. Measured against all the files the
+    // run handles, so one bad new file among thousands does not stop an update.
+    let files_failed = manifest.failures.len() - build.failed_indexes.len();
+    let handled = manifest.totals.fetched + manifest.totals.skipped + files_failed;
+    if files_failed as f64 > tuning.max_failed_percent / 100.0 * handled as f64 {
+        let reason = format!(
+            "{files_failed} of {handled} files failed, more than {}%",
+            tuning.max_failed_percent
+        );
+        return refuse(store, manifest, reason, log);
+    }
     build_generation(store, build, manifest, tuning, log)
+}
+
+/// Keeps `current` and records why in `manifest.failed.json`.
+fn refuse(
+    store: &Store,
+    manifest: &mut Manifest,
+    reason: String,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<(), String> {
+    log(&format!(
+        "{reason}: no new generation; `current` is unchanged"
+    ));
+    manifest.refused_switch = Some(reason);
+    write_json(&store.failed_manifest_path(), manifest, true)
 }
 
 /// The generation `current` points to, when it exists, holds this index commit, sources, failures
@@ -1223,8 +1303,9 @@ fn build_generation(
 /// reload, and the one before stays for rolling back by hand.
 const KEPT_GENERATIONS: usize = 2;
 
-/// Takes an exclusive lock on `FONTS_DIR/.sync.lock`, held until the returned file is dropped.
-fn lock(store: &Store) -> Result<std::fs::File, String> {
+/// Takes an exclusive lock on `FONTS_DIR/.sync.lock`, waiting for another sync to release it, and
+/// holds it until the returned file is dropped.
+fn lock(store: &Store, log: &(dyn Fn(&str) + Sync)) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(store.root())
         .map_err(|e| format!("creating {}: {e}", store.root().display()))?;
     let path = store.root().join(".sync.lock");
@@ -1236,7 +1317,14 @@ fn lock(store: &Store) -> Result<std::fs::File, String> {
         .map_err(|e| format!("opening {}: {e}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err("another sync is running".into()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            // Another pod is syncing the shared volume. When it is done, this run is the cheap
+            // "nothing changed" one instead of a crash-looping init container.
+            log("another sync is running; waiting for it");
+            file.lock()
+                .map_err(|e| format!("locking {}: {e}", path.display()))?;
+            Ok(file)
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(format!("locking {}: {e}", path.display())),
     }
 }
@@ -1271,6 +1359,7 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    let kept = || has_loadable_current(&Store::new(&cfg.fonts_dir));
     match run(&cfg, &HttpFetch::new(), &|line| println!("{line}")) {
         Ok(m) if m.serving() => {
             if !m.failures.is_empty() {
@@ -1281,12 +1370,34 @@ pub fn main() -> i32 {
             }
             0
         }
+        // A pod must start when the mirror's sources are down or a run was refused, as long as
+        // a generation it can serve is on the volume. The reason is in the log and in
+        // `manifest.failed.json`.
+        Ok(m) if kept() => {
+            println!(
+                "WARNING {}: serving the generation already on the volume",
+                m.refused_switch.as_deref().unwrap_or("no new generation")
+            );
+            0
+        }
         Ok(_) => 1,
+        Err(e) if kept() => {
+            println!("WARNING sync: {e}: serving the generation already on the volume");
+            0
+        }
         Err(e) => {
             eprintln!("sync: {e}");
             1
         }
     }
+}
+
+/// Whether `current` points to a complete generation.
+fn has_loadable_current(store: &Store) -> bool {
+    store.current_generation().is_some_and(|name| {
+        let dir = store.generation_dir(&name);
+        dir.join(FACES).is_file() && dir.join(MANIFEST).is_file()
+    })
 }
 
 #[cfg(test)]
@@ -1360,6 +1471,75 @@ mod tests {
             pairs.push((key, bad.to_string()));
             assert!(lookup(&pairs).is_err(), "{key}={bad}");
         }
+    }
+
+    /// Serves the raw URL and the CDN URL of `removed.json` separately.
+    struct TwoUrls {
+        raw: Result<String, String>,
+        cdn: Result<String, String>,
+    }
+
+    impl Fetch for TwoUrls {
+        fn get_to(&self, url: &str, _: u64, sink: &mut dyn Write) -> Result<(), String> {
+            let answer = if url.contains("raw.githubusercontent.com") {
+                &self.raw
+            } else {
+                &self.cdn
+            };
+            sink.write_all(answer.clone()?.as_bytes())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn a_stale_cdn_copy_of_the_takedown_list_cannot_lift_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let cfg = lookup(&good()).unwrap();
+        let (kept, new) = ("a".repeat(64), "b".repeat(64));
+        let in_force = || std::fs::write(store.removed_path(), format!("[\"{kept}\"]")).unwrap();
+        let list_of =
+            |fetch: TwoUrls| read_removed(&cfg, &store, &fetch, &|_| {}, &mut Vec::new()).unwrap();
+        let only_new = format!("[\"{new}\"]");
+
+        // The repository's own file is the authority and may drop an entry.
+        in_force();
+        let raw = list_of(TwoUrls {
+            raw: Ok(only_new.clone()),
+            cdn: Ok("[]".into()),
+        });
+        assert_eq!(raw, BTreeSet::from([new.clone()]));
+
+        // Only the CDN copy answered: it may add, and the entries in force stay.
+        in_force();
+        let cdn = list_of(TwoUrls {
+            raw: Err("HTTP 503".into()),
+            cdn: Ok(only_new),
+        });
+        assert_eq!(cdn, BTreeSet::from([new, kept]));
+    }
+
+    #[test]
+    fn a_sync_waits_for_another_one_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let held = lock(&store, &|_| {}).unwrap();
+        let other = store.clone();
+        let waiter = std::thread::spawn(move || lock(&other, &|_| {}).is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!waiter.is_finished(), "it waits while the lock is held");
+        drop(held);
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn only_overload_and_server_errors_are_retried_and_the_wait_is_capped() {
+        use std::time::Duration;
+        assert_eq!(retry_wait(404, None, 0), None);
+        assert_eq!(retry_wait(403, Some("5"), 0), None);
+        assert_eq!(retry_wait(503, None, 1), Some(Duration::from_secs(2)));
+        assert_eq!(retry_wait(429, Some("7"), 0), Some(Duration::from_secs(7)));
+        assert_eq!(retry_wait(429, Some("3600"), 0), Some(MAX_WAIT));
     }
 
     #[test]

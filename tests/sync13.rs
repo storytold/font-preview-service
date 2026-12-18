@@ -21,6 +21,7 @@ use tower::ServiceExt;
 const ABEEZEE: &[u8] = include_bytes!("data/abeezee/ABeeZee-Regular.ttf");
 const BARTLE: &[u8] = include_bytes!("data/BBHBartle-Regular.ttf");
 const ORBITRON: &[u8] = include_bytes!("data/orbitron/Orbitron[wght].ttf");
+const SARABUN: &[u8] = include_bytes!("data/sarabun/Sarabun-Regular.ttf");
 const OFL: &[u8] = include_bytes!("data/OFL.txt");
 const FONTLOG: &[u8] = b"FONTLOG for Direct Sans\n";
 const ZIP_URL: &str = "https://github.com/acme/zipped/releases/download/v1/ZippedSans.zip";
@@ -75,7 +76,8 @@ fn world(removed: &[&str]) -> World {
         "license_file": text("LICENSE", OFL), "reserved_names": [], "sample_script": "Latn",
         "repo": "acme/direct", "ref": "v1",
         "extra_files": [{"path": "FONTLOG.txt", "size": FONTLOG.len(), "sha256": sha(FONTLOG), "kind": "fontlog"}],
-        "files": [file_entry("fonts/DirectSans.ttf", ABEEZEE)],
+        // The store reader leaves out a file name it can't write; the face must go with it.
+        "files": [file_entry("fonts/DirectSans.ttf", ABEEZEE), file_entry("fonts/宋体-Regular.ttf", SARABUN)],
     });
     let zipped = json!({
         "family": "Zipped Sans", "license": "CC0", "license_spdx": "CC0-1.0", "license_path": null,
@@ -188,10 +190,17 @@ impl Recording {
     }
 }
 
+/// A sync that tolerates the fixture's bad files (a third of its new ones).
 fn sync(w: &World, dir: &std::path::Path) -> (Manifest, Recording) {
+    sync_at(w, dir, 50.0)
+}
+
+fn sync_at(w: &World, dir: &std::path::Path, max_failed_percent: f64) -> (Manifest, Recording) {
     let port = serve(w.server.clone());
     let fetch = Recording(Local(port), Mutex::new(Vec::new()));
-    let m = run(&config(dir, &w.sources_sha256), &fetch, &|_| {}).unwrap();
+    let mut cfg = config(dir, &w.sources_sha256);
+    cfg.tuning.max_failed_percent = max_failed_percent;
+    let m = run(&cfg, &fetch, &|_| {}).unwrap();
     (m, fetch)
 }
 
@@ -262,6 +271,10 @@ fn a_1_3_sync_stores_what_checks_out_and_reports_the_rest() {
     let in_faces = |bytes: &[u8]| faces["faces"].get(sha(bytes)).is_some();
     assert!(in_faces(ABEEZEE) && in_faces(BARTLE));
     assert!(!in_faces(ORBITRON), "taken down");
+    assert!(
+        !in_faces(SARABUN),
+        "a file the index reader left out has no face"
+    );
     assert!(!in_faces(&tampered(ABEEZEE, 100)) && !in_faces(&tampered(ABEEZEE, 200)));
     let licences: Vec<&str> = faces["licences"]
         .as_array()
@@ -292,6 +305,21 @@ fn a_1_3_sync_stores_what_checks_out_and_reports_the_rest() {
     let (again, _) = sync(&w, dir.path());
     assert!(again.unchanged, "{again:?}");
     assert_eq!(again.generation, m.generation);
+}
+
+#[test]
+fn many_new_files_failing_refuse_the_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two of the fixture's files are bad: far above the default 1%.
+    let (m, _) = sync_at(&world(&[]), dir.path(), 1.0);
+    assert!(
+        m.refused_switch
+            .as_deref()
+            .is_some_and(|r| r.contains("files failed")),
+        "{m:?}"
+    );
+    assert!(m.generation.is_none());
+    assert!(Store::new(dir.path()).failed_manifest_path().is_file());
 }
 
 #[test]

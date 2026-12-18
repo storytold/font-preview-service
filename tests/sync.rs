@@ -132,12 +132,10 @@ fn a_file_that_cannot_be_fetched_is_left_out_of_the_new_generation() {
         .remove("ofl/bbhbartle/BBHBartle-Regular.ttf");
     std::fs::remove_file(store.path(Kind::File, &sha256_hex(BARTLE))).unwrap();
     let port = serve(broken.server.clone());
-    let m = run(
-        &config(dir.path(), &broken.sources_sha256),
-        &Local(port),
-        &|_| {},
-    )
-    .unwrap();
+    // One of this fixture's two files: far above the default share that refuses a switch.
+    let mut cfg = config(dir.path(), &broken.sources_sha256);
+    cfg.tuning.max_failed_percent = 60.0;
+    let m = run(&cfg, &Local(port), &|_| {}).unwrap();
     assert_eq!(m.totals.failed, 1);
     assert!(!m.succeeded(), "the failure is still reported");
     let name = m.generation.expect("the rest is built");

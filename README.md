@@ -68,7 +68,7 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 | `REMOVED_REF` | `main` | Branch, tag or commit of that file. |
 | `SYNC_THREADS` | available parallelism, at most 4 | Workers. |
 | `SYNC_MEMORY_MB` | `512` | Summed size of the font files being subset at once. |
-| `SYNC_MAX_FAILED_PERCENT` | `1` | Above this share of faces whose subset failed, the run keeps `current` and exits non-zero. |
+| `SYNC_MAX_FAILED_PERCENT` | `1` | Above this share of faces whose subset failed, or of files that could not be fetched or checked, the run keeps `current` and records why in `manifest.failed.json`. |
 | `SYNC_VERIFY` | `hash` | `hash` reads every stored file and checks its sha256 on each run, so a damaged file is fetched again; `size` only checks sizes and reads no file, which makes a start with nothing new fast on a large volume. |
 | `SYNC_FORCE` | unset | `1` builds a generation even when the index is unchanged. |
 
@@ -92,8 +92,9 @@ Behaviour worth knowing:
   mirror repository, writes it to `removed.json` on the volume (so a refused switch
   does not delay it), deletes those blobs, leaves them out of the generation and
   stores the list in it. The server answers `410` for them on `/v1/files`,
-  `/v1/licences` and `/v1/faces`. A mirror with no `removed.json` has no removals;
-  one that cannot be read leaves the current generation's list in force and adds
+  `/v1/licences` and `/v1/faces`. A list read from the jsDelivr copy (the repository's raw file did not answer) is merged
+  with the list in force, so a stale CDN copy cannot lift a takedown. A mirror with no
+  `removed.json` has no removals; one that cannot be read leaves the current generation's list in force and adds
   a warning to the manifest.
 
 - **The index must be format 1.2 or newer.** Format 1.1 has no `samples` table, so every
@@ -104,11 +105,19 @@ Behaviour worth knowing:
   and exits 0 after fetching `sources.json`, the indexes and `removed.json`, and
   hashing every stored file (the whole volume is read once; the time is its read
   speed). `SYNC_VERIFY=size` skips the hashing.
-- **A refused switch keeps the old generation.** More failed subsets than
-  `SYNC_MAX_FAILED_PERCENT`, or the index of a served source failing, write
-  `manifest.failed.json` and leave `current` where it was, so the service keeps
-  serving the previous generation. The sync exits 0 once `current` holds this
-  run's index, with or without files left out, and 1 otherwise.
+- **A refused switch keeps the old generation.** Too many failed subsets or files
+  (`SYNC_MAX_FAILED_PERCENT`), the index of a served source failing, or no index
+  readable, write `manifest.failed.json` and leave `current` where it was, so the
+  service keeps serving the previous generation.
+- **Exit codes.** 0 when `current` holds this run's index, with or without files left
+  out. Also 0 when the run could not switch (a refusal, `sources.json` unreadable,
+  GitHub down) but a complete generation is on the volume: the reason is in the log,
+  so a starting pod is not held back. 1 when there is nothing to serve. 2 for bad
+  configuration.
+- **Concurrent syncs wait.** The sync holds `FONTS_DIR/.sync.lock`; a second one logs
+  that it waits and then does the cheap unchanged run.
+- **Downloads retry** a 429 or 5xx up to three tries, honouring `Retry-After` (at most
+  30 s).
 - **Old generations are pruned** after a successful switch, but font files are
   content-addressed and shared, so a re-run usually fetches nothing.
 

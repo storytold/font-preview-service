@@ -30,17 +30,27 @@ pub fn parse(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
     Ok(list.into_iter().collect())
 }
 
+/// The list and whether it came from the first URL, the authoritative one (the repository's raw
+/// file). A later URL is a CDN copy that may be hours old, so the caller must not let it shorten
+/// a list.
+pub struct Found {
+    pub list: BTreeSet<String>,
+    pub authoritative: bool,
+}
+
 /// What `removed.json` looks like on the mirror, or why it can't be had. `Ok(None)` is a mirror
 /// that has no such file (every URL answered 404), which means nothing was taken down yet.
-pub fn fetch(
-    fetch: &dyn crate::sync::Fetch,
-    urls: &[String],
-) -> Result<Option<BTreeSet<String>>, String> {
+pub fn fetch(fetch: &dyn crate::sync::Fetch, urls: &[String]) -> Result<Option<Found>, String> {
     let mut absent = true;
     let mut last = "no URL to try".to_string();
-    for url in urls {
+    for (i, url) in urls.iter().enumerate() {
         match fetch.get(url, MAX_BYTES).and_then(|b| parse(&b)) {
-            Ok(list) => return Ok(Some(list)),
+            Ok(list) => {
+                return Ok(Some(Found {
+                    list,
+                    authoritative: i == 0,
+                }));
+            }
             Err(e) => {
                 absent &= e.ends_with("HTTP 404");
                 last = format!("{url}: {e}");
