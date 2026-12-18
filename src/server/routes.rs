@@ -378,7 +378,8 @@ struct Job {
 }
 
 async fn on_demand(app: Arc<App>, generation: Arc<Generation>, job: Job, req: Parts) -> Response {
-    if let Err(wait) = app.limiter.check(client_ip(&app, &req), Instant::now()) {
+    let ip = client_ip(&app, &req);
+    if let Err(wait) = app.limiter.check(ip, Instant::now()) {
         let mut r = error(StatusCode::TOO_MANY_REQUESTS, "too many requests\n");
         let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
         r.headers_mut().insert(header::RETRY_AFTER, secs.into());
@@ -389,6 +390,12 @@ async fn on_demand(app: Arc<App>, generation: Arc<Generation>, job: Job, req: Pa
         return respond_cached(&req.headers, &cached, &[]);
     }
     inc(&app.metrics.response_misses);
+    let Some(place) = app.per_client.enter(ip) else {
+        let mut r = error(StatusCode::TOO_MANY_REQUESTS, "too many requests\n");
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return r;
+    };
     let Some(permit) = app.gate.acquire().await else {
         return busy();
     };
@@ -396,7 +403,7 @@ async fn on_demand(app: Arc<App>, generation: Arc<Generation>, job: Job, req: Pa
     let worker = app.clone();
     let key = job.key.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let (_permit, _place) = (permit, place);
         compute(&worker, &generation, &job)
     })
     .await
