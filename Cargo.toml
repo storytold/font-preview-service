@@ -8,8 +8,8 @@ members = ["crates/harfbuzz-subset-sys"]
 
 [dependencies]
 axum = "0.8.9"
-craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "371364bf0f75749286389243b81f66171eca2bf2" }
-craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "371364bf0f75749286389243b81f66171eca2bf2" }
+craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "4c6975ccbbecc5ce888e0423778aca5dc0fe36b1" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "4c6975ccbbecc5ce888e0423778aca5dc0fe36b1" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 harfbuzz-subset-sys = { path = "crates/harfbuzz-subset-sys" }
 http-body = "1.0.1"

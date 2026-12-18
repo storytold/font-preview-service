@@ -83,9 +83,9 @@ Behaviour worth knowing:
 - **One bad index or file does not stop the run.** A file that cannot be had or
   whose bytes differ from the index is not stored and is left out of the
   generation; an index that cannot be read is skipped. Both are listed in
-  `failures` and the run exits 1. The exception is an index of a source the
-  current generation serves: its failure keeps `current`, so a network error
-  cannot take that source out.
+  `failures` and the log, and the run still exits 0 because `current` serves the rest. The exception is an index of a source the
+  current generation serves: its failure keeps `current` and the run exits 1, so a
+  network error cannot take that source out.
 - **Takedowns.** Each run reads `removed.json` (a JSON array of sha256) from the
   mirror repository, deletes those blobs, leaves them out of the generation and
   stores the list in it. The server answers `410` for them on `/v1/files`,
@@ -97,12 +97,15 @@ Behaviour worth knowing:
   `sample` and `var` subset fails with *"the index gives no sample text"* and the
   run refuses to switch `current`. The server reads the extra 1.2 fields through
   its own view; do not pin an older commit to "fix" a failure.
-- **A run with nothing to do is cheap.** It reports `unchanged: current -> … stays`
-  and exits 0 in about 20 seconds, after fetching `sources.json` and the indexes.
-- **Failures keep the old generation.** Fetch failures, or more failed subsets
-  than `SYNC_MAX_FAILED_PERCENT`, write `failed.json` and leave `current` where it
-  was, so the service keeps serving the previous generation. The sync only exits
-  0 once `current` holds this run's index.
+- **A run with nothing to do downloads nothing.** It reports `unchanged: current -> … stays`
+  and exits 0 after fetching `sources.json`, the indexes and `removed.json`, and
+  hashing every stored file (the whole volume is read once; the time is its read
+  speed).
+- **A refused switch keeps the old generation.** More failed subsets than
+  `SYNC_MAX_FAILED_PERCENT`, or the index of a served source failing, write
+  `manifest.failed.json` and leave `current` where it was, so the service keeps
+  serving the previous generation. The sync exits 0 once `current` holds this
+  run's index, with or without files left out, and 1 otherwise.
 - **Old generations are pruned** after a successful switch, but font files are
   content-addressed and shared, so a re-run usually fetches nothing.
 

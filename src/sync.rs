@@ -334,9 +334,16 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Whether `current` now holds this run's index: the exit status of `sync`.
+    /// Whether the run had no failure at all.
     pub fn succeeded(&self) -> bool {
         self.failures.is_empty() && self.refused_switch.is_none()
+    }
+
+    /// Whether `current` holds this run's index, with or without files and indexes left out:
+    /// the exit status of `sync`. A pod's init step must not fail over a font that is missing
+    /// from the generation it can serve; the failures are in the log and the manifest.
+    pub fn serving(&self) -> bool {
+        self.generation.is_some() && self.refused_switch.is_none()
     }
 }
 
@@ -1167,7 +1174,15 @@ pub fn main() -> i32 {
         }
     };
     match run(&cfg, &HttpFetch::new(), &|line| println!("{line}")) {
-        Ok(m) if m.succeeded() => 0,
+        Ok(m) if m.serving() => {
+            if !m.failures.is_empty() {
+                println!(
+                    "WARNING {} failures: those indexes and files are left out of the generation",
+                    m.failures.len()
+                );
+            }
+            0
+        }
         Ok(_) => 1,
         Err(e) => {
             eprintln!("sync: {e}");
