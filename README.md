@@ -71,6 +71,7 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 | `SYNC_MAX_FAILED_PERCENT` | `1` | Above this share of faces whose subset failed, or of files that could not be fetched or checked, the run keeps `current` and records why in `manifest.failed.json`. |
 | `SYNC_VERIFY` | `hash` | `hash` reads every stored file and checks its sha256 on each run, so a damaged file is fetched again; `size` only checks sizes and reads no file, which makes a start with nothing new fast on a large volume. |
 | `SYNC_FORCE` | unset | `1` builds a generation even when the index is unchanged. |
+| `SYNC_KEEP_ON_FAILURE` | unset | `1` makes a refused or failed run exit 0 when a complete generation is on the volume, for pods that must start on it. Unset, such a run exits 1. |
 
 Behaviour worth knowing:
 
@@ -86,8 +87,8 @@ Behaviour worth knowing:
   whose bytes differ from the index is not stored and is left out of the
   generation; an index that cannot be read is skipped. Both are listed in
   `failures` and the log, and the run still exits 0 because `current` serves the rest. The exception is an index of a source the
-  current generation serves: its failure keeps `current` and the run exits 1, so a
-  network error cannot take that source out.
+  current generation serves: its failure keeps `current` and the run exits 1 (0 with
+  `SYNC_KEEP_ON_FAILURE=1`), so a network error cannot take that source out.
 - **Takedowns.** Each run reads `removed.json` (a JSON array of sha256) from the
   mirror repository, writes it to `removed.json` on the volume (so a refused switch
   does not delay it), deletes those blobs, leaves them out of the generation and
@@ -110,9 +111,11 @@ Behaviour worth knowing:
   readable, write `manifest.failed.json` and leave `current` where it was, so the
   service keeps serving the previous generation.
 - **Exit codes.** 0 when `current` holds this run's index, with or without files left
-  out. Also 0 when the run could not switch (a refusal, `sources.json` unreadable,
-  GitHub down) but a complete generation is on the volume: the reason is in the log,
-  so a starting pod is not held back. 1 when there is nothing to serve. 2 for bad
+  out. A run that could not switch (a refusal, an index that does not match its pin,
+  `sources.json` unreadable, GitHub down) exits 1, so a deploy sees that the new pin is
+  not live; `current` keeps the old generation. With `SYNC_KEEP_ON_FAILURE=1` it exits 0
+  instead when a complete generation is on the volume (the reason is in the log), so a
+  starting pod is not held back. 1 when there is nothing to serve. 2 for bad
   configuration.
 - **Concurrent syncs wait.** The sync holds `FONTS_DIR/.sync.lock`; a second one logs
   that it waits and then does the cheap unchanged run.

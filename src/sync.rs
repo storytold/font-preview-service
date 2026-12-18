@@ -173,6 +173,10 @@ pub struct Tuning {
     /// `SYNC_VERIFY`: `hash` (default) reads every stored file and checks its sha256, which finds
     /// a damaged one and fetches it again; `size` only checks its size, so a start reads no file.
     pub verify: Verify,
+    /// `SYNC_KEEP_ON_FAILURE=1`: a run that was refused or failed still exits 0 when a complete
+    /// generation is on the volume, so a starting pod is not held back. Unset, such a run exits 1
+    /// and a caller that reads the exit status (`deploy.sh index`, the `fps-sync` unit) sees it.
+    pub keep_on_failure: bool,
 }
 
 /// How much of a stored file the sync checks before it skips fetching it.
@@ -192,6 +196,7 @@ impl Default for Tuning {
             max_failed_percent: 1.0,
             force: false,
             verify: Verify::Hash,
+            keep_on_failure: false,
         }
     }
 }
@@ -226,6 +231,7 @@ impl Tuning {
             memory_bytes: memory_mb.map_or(default.memory_bytes, |mb| mb << 20),
             max_failed_percent,
             force: get("SYNC_FORCE").as_deref() == Some("1"),
+            keep_on_failure: get("SYNC_KEEP_ON_FAILURE").as_deref() == Some("1"),
             verify: match get("SYNC_VERIFY").filter(|v| !v.is_empty()).as_deref() {
                 None | Some("hash") => Verify::Hash,
                 Some("size") => Verify::Size,
@@ -1363,7 +1369,7 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let kept = || has_loadable_current(&Store::new(&cfg.fonts_dir));
+    let kept = || cfg.tuning.keep_on_failure && has_loadable_current(&Store::new(&cfg.fonts_dir));
     match run(&cfg, &HttpFetch::new(), &|line| println!("{line}")) {
         Ok(m) if m.serving() => {
             if !m.failures.is_empty() {
@@ -1374,9 +1380,10 @@ pub fn main() -> i32 {
             }
             0
         }
-        // A pod must start when the mirror's sources are down or a run was refused, as long as
-        // a generation it can serve is on the volume. The reason is in the log and in
-        // `manifest.failed.json`.
+        // With `SYNC_KEEP_ON_FAILURE=1` a pod starts when the mirror's sources are down or a run
+        // was refused, as long as a generation it can serve is on the volume. The reason is in
+        // the log and in `manifest.failed.json`. Without it the run fails, so a deploy sees that
+        // the new pin is not live.
         Ok(m) if kept() => {
             println!(
                 "WARNING {}: serving the generation already on the volume",
