@@ -30,5 +30,13 @@ jobs:
           persist-credentials: false
       - name: Install gh-actions-lock
         run: gh extension install github/gh-actions-lock --pin v0.4.1
+      # The v0.4.1 release is immutable upstream, but check the installed binary against the
+      # linux-amd64 asset digest anyway so a re-pointed tag or asset cannot run unnoticed.
+      - name: Check the gh-actions-lock binary digest
+        env:
+          SHA256: 39deb2fe714dbf74b073d8245fc7f3d50cd0eee18d5c0900e9e849ae933ae17e
+        run: |
+          bin="${XDG_DATA_HOME:-$HOME/.local/share}/gh/extensions/gh-actions-lock/gh-actions-lock"
+          echo "$SHA256  $bin" | sha256sum --check --strict
       - name: Verify the lockfile
         run: gh actions-lock --verify
