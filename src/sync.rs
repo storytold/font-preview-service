@@ -987,12 +987,6 @@ pub fn run(
         log(&format!("WARNING {problem}"));
     }
     let pin = cfg.pin();
-    let sources =
-        read_sources(cfg, &pin, fetch).map_err(|e| format!("reading sources.json: {e}"))?;
-    log(&format!(
-        "sources.json lists {} indexes",
-        sources.indexes.len()
-    ));
     let mut warnings = Vec::new();
     let removed = read_removed(cfg, &store, fetch, log, &mut warnings)?;
     let mut removed_deleted = 0;
@@ -1006,6 +1000,12 @@ pub fn run(
     log(&format!(
         "removed.json: {} files, {removed_deleted} deleted",
         removed.len()
+    ));
+    let sources =
+        read_sources(cfg, &pin, fetch).map_err(|e| format!("reading sources.json: {e}"))?;
+    log(&format!(
+        "sources.json lists {} indexes",
+        sources.indexes.len()
     ));
     let mut jobs = Jobs::new(cfg, removed.clone());
     let (mut reports, mut failures, mut failed_indexes) = (Vec::new(), Vec::new(), Vec::new());
@@ -1610,5 +1610,37 @@ mod tests {
             process(&missing, &store, &Failing, Verify::Hash),
             Outcome::Failed(_)
         ));
+    }
+
+    /// Serves `removed.json` and fails everything else, `sources.json` included.
+    struct OnlyRemoved(String);
+    impl Fetch for OnlyRemoved {
+        fn get_to(&self, url: &str, _: u64, sink: &mut dyn Write) -> Result<(), String> {
+            if url.ends_with("/removed.json") {
+                sink.write_all(self.0.as_bytes()).map_err(|e| e.to_string())
+            } else {
+                Err(format!("no route to {url}"))
+            }
+        }
+    }
+
+    #[test]
+    fn takedowns_apply_when_sources_json_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let bytes = b"taken down";
+        let sha = sha256_hex(bytes);
+        store.put(Kind::File, &sha, bytes).unwrap();
+        let mut pairs = good();
+        pairs.retain(|(k, _)| *k != "FONTS_DIR");
+        pairs.push(("FONTS_DIR", dir.path().to_str().unwrap().to_string()));
+        let cfg = lookup(&pairs).unwrap();
+
+        let result = run(&cfg, &OnlyRemoved(format!("[\"{sha}\"]")), &|_| {});
+
+        assert!(result.is_err());
+        assert!(!store.path(Kind::File, &sha).exists());
+        let on_volume = std::fs::read(store.removed_path()).unwrap();
+        assert_eq!(removed::parse(&on_volume).unwrap(), BTreeSet::from([sha]));
     }
 }
