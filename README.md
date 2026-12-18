@@ -68,6 +68,7 @@ INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
 | `SYNC_THREADS` | available parallelism, at most 4 | Workers. |
 | `SYNC_MEMORY_MB` | `512` | Summed size of the font files being subset at once. |
 | `SYNC_MAX_FAILED_PERCENT` | `1` | Above this share of faces whose subset failed, the run keeps `current` and exits non-zero. |
+| `SYNC_VERIFY` | `hash` | `hash` reads every stored file and checks its sha256 on each run, so a damaged file is fetched again; `size` only checks sizes and reads no file, which makes a start with nothing new fast on a large volume. |
 | `SYNC_FORCE` | unset | `1` builds a generation even when the index is unchanged. |
 
 Behaviour worth knowing:
@@ -100,7 +101,7 @@ Behaviour worth knowing:
 - **A run with nothing to do downloads nothing.** It reports `unchanged: current -> … stays`
   and exits 0 after fetching `sources.json`, the indexes and `removed.json`, and
   hashing every stored file (the whole volume is read once; the time is its read
-  speed).
+  speed). `SYNC_VERIFY=size` skips the hashing.
 - **A refused switch keeps the old generation.** More failed subsets than
   `SYNC_MAX_FAILED_PERCENT`, or the index of a served source failing, write
   `manifest.failed.json` and leave `current` where it was, so the service keeps

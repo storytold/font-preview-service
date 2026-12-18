@@ -127,6 +127,16 @@ pub struct Tuning {
     pub max_failed_percent: f64,
     /// `SYNC_FORCE=1`: build a generation even when nothing changed.
     pub force: bool,
+    /// `SYNC_VERIFY`: `hash` (default) reads every stored file and checks its sha256, which finds
+    /// a damaged one and fetches it again; `size` only checks its size, so a start reads no file.
+    pub verify: Verify,
+}
+
+/// How much of a stored file the sync checks before it skips fetching it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verify {
+    Hash,
+    Size,
 }
 
 impl Default for Tuning {
@@ -138,6 +148,7 @@ impl Default for Tuning {
             memory_bytes: 512 << 20,
             max_failed_percent: 1.0,
             force: false,
+            verify: Verify::Hash,
         }
     }
 }
@@ -172,6 +183,13 @@ impl Tuning {
             memory_bytes: memory_mb.map_or(default.memory_bytes, |mb| mb << 20),
             max_failed_percent,
             force: get("SYNC_FORCE").as_deref() == Some("1"),
+            verify: match get("SYNC_VERIFY").filter(|v| !v.is_empty()).as_deref() {
+                None | Some("hash") => Verify::Hash,
+                Some("size") => Verify::Size,
+                Some(other) => {
+                    return Err(format!("SYNC_VERIFY `{other}` is not `hash` or `size`"));
+                }
+            },
         })
     }
 
@@ -582,8 +600,12 @@ fn fetch_direct(job: &Job, store: &Store, fetch: &dyn Fetch) -> Result<(), Strin
     })
 }
 
-fn process(job: &Job, store: &Store, fetch: &dyn Fetch) -> Outcome {
-    if store.has(job.kind, &job.sha256, job.size) {
+fn process(job: &Job, store: &Store, fetch: &dyn Fetch, verify: Verify) -> Outcome {
+    let present = match verify {
+        Verify::Hash => store.has(job.kind, &job.sha256, job.size),
+        Verify::Size => store.has_size(job.kind, &job.sha256, job.size),
+    };
+    if present {
         return Outcome::Skipped;
     }
     match fetch_direct(job, store, fetch) {
@@ -622,7 +644,13 @@ impl Run {
 }
 
 /// Fetches every job over `WORKERS` threads, then unpacks what only an archive gives.
-fn run_jobs(jobs: &[Job], store: &Store, fetch: &dyn Fetch, log: &(dyn Fn(&str) + Sync)) -> Run {
+fn run_jobs(
+    jobs: &[Job],
+    store: &Store,
+    fetch: &dyn Fetch,
+    verify: Verify,
+    log: &(dyn Fn(&str) + Sync),
+) -> Run {
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let results = Mutex::new((Run::default(), Vec::new()));
@@ -630,7 +658,7 @@ fn run_jobs(jobs: &[Job], store: &Store, fetch: &dyn Fetch, log: &(dyn Fn(&str) 
         for _ in 0..WORKERS {
             scope.spawn(|| {
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = process(job, store, fetch);
+                    let outcome = process(job, store, fetch, verify);
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(LOG_EVERY) {
                         log(&format!("{n}/{} files handled", jobs.len()));
@@ -885,7 +913,7 @@ pub fn run(
         }
     }
     let jobs = jobs.jobs;
-    let found = run_jobs(&jobs, &store, fetch, log);
+    let found = run_jobs(&jobs, &store, fetch, cfg.tuning.verify, log);
     // A file the run could not store, or that was taken down, has no face in the generation.
     faces.retain(|f| !found.missing.contains(&f.sha256) && !removed.contains(&f.sha256));
     let licences: BTreeSet<String> = jobs
@@ -1256,6 +1284,7 @@ mod tests {
             ("SYNC_THREADS", "0"),
             ("SYNC_MEMORY_MB", "lots"),
             ("SYNC_MAX_FAILED_PERCENT", "101"),
+            ("SYNC_VERIFY", "fast"),
         ] {
             let mut pairs = without(key);
             pairs.push((key, bad.to_string()));
@@ -1286,14 +1315,17 @@ mod tests {
             urls: vec!["https://example.invalid/x".into()],
             archive: None,
         };
-        assert!(matches!(process(&job, &store, &Failing), Outcome::Skipped));
+        assert!(matches!(
+            process(&job, &store, &Failing, Verify::Hash),
+            Outcome::Skipped
+        ));
         let missing = Job {
             sha256: sha256_hex(b"other"),
             size: 5,
             ..job
         };
         assert!(matches!(
-            process(&missing, &store, &Failing),
+            process(&missing, &store, &Failing, Verify::Hash),
             Outcome::Failed(_)
         ));
     }

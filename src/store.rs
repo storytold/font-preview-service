@@ -242,6 +242,11 @@ impl Store {
         sha256_file(&path).is_ok_and(|actual| actual == sha256)
     }
 
+    /// Whether the blob is on disk with exactly this size, without reading it.
+    pub fn has_size(&self, kind: Kind, sha256: &str, size: u64) -> bool {
+        fs::metadata(self.path(kind, sha256)).is_ok_and(|m| m.is_file() && m.len() == size)
+    }
+
     /// Removes the blob of either kind with this sha256. Returns whether one existed.
     pub fn remove(&self, sha256: &str) -> io::Result<bool> {
         let mut found = false;
