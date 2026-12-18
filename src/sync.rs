@@ -443,13 +443,35 @@ struct Job {
     archive: Option<ArchiveRef>,
 }
 
+/// The scheme, lowercased host (without a trailing dot) and effective port of an http(s) URL, so
+/// `HTTPS://Fonts.Artcraft.Build.:443/x` is the origin of `https://fonts.artcraft.build/y`.
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse().ok()?)
+        }
+        _ => (authority, default),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some((scheme, host, port))
+}
+
 /// The jobs of all sources. One job per distinct blob, so shared blobs are fetched once; a blob
 /// already seen from another source gains this source's URLs as extra mirrors.
 struct Jobs {
     seen: HashMap<(Kind, String), usize>,
     jobs: Vec<Job>,
-    /// Templates starting here are the service asking itself.
-    own: String,
+    /// Templates for this origin are the service asking itself.
+    own: Option<(String, String, u16)>,
     /// Files taken down: never fetched.
     removed: BTreeSet<String>,
 }
@@ -459,7 +481,7 @@ impl Jobs {
         Self {
             seen: HashMap::new(),
             jobs: Vec::new(),
-            own: format!("{}/", cfg.service_url.trim_end_matches('/')),
+            own: origin(&cfg.service_url),
             removed,
         }
     }
@@ -468,7 +490,8 @@ impl Jobs {
         if self.removed.contains(&job.sha256) {
             return;
         }
-        job.urls.retain(|u| !u.starts_with(&self.own));
+        job.urls
+            .retain(|u| self.own.is_none() || origin(u) != self.own);
         match self.seen.get(&(job.kind, job.sha256.clone())) {
             Some(&i) => {
                 for url in job.urls {
@@ -587,10 +610,16 @@ fn fetch_direct(job: &Job, store: &Store, fetch: &dyn Fetch) -> Result<(), Strin
                 .and_then(|()| file.rewind())
                 .map_err(|e| format!("writing failed: {e}"))?;
             let mut out = HashingWriter::new(&mut *file);
-            let got = fetch.get_to(url, max, &mut out).and_then(|()| {
-                let (len, sha256) = out.finish();
-                check_body(job, len, &sha256)
-            });
+            let got = fetch
+                .get_to(url, max, &mut out)
+                .and_then(|()| {
+                    let (len, sha256) = out.finish();
+                    check_body(job, len, &sha256)
+                })
+                .and_then(|()| match job.kind {
+                    Kind::File => check_signature(file),
+                    Kind::Licence => Ok(()),
+                });
             match got {
                 Ok(()) => return Ok(()),
                 Err(e) => last = format!("{url}: {e}"),
@@ -598,6 +627,20 @@ fn fetch_direct(job: &Job, store: &Store, fetch: &dyn Fetch) -> Result<(), Strin
         }
         Err(last)
     })
+}
+
+/// A font file starts with one of the signatures of TrueType, OpenType, collections and the web
+/// formats. The deeper check is the precompute step's: reading the whole file back would put it in
+/// memory.
+fn check_signature(file: &mut std::fs::File) -> Result<(), String> {
+    let mut head = [0u8; 4];
+    file.rewind()
+        .and_then(|()| file.read_exact(&mut head))
+        .map_err(|e| format!("reading failed: {e}"))?;
+    match &head {
+        b"\0\x01\0\0" | b"true" | b"OTTO" | b"ttcf" | b"wOFF" | b"wOF2" => Ok(()),
+        _ => Err("the file is not a font".into()),
+    }
 }
 
 fn process(job: &Job, store: &Store, fetch: &dyn Fetch, verify: Verify) -> Outcome {
@@ -621,7 +664,7 @@ struct Run {
     totals: Totals,
     failures: Vec<Failure>,
     /// The sha256 of every blob that is not in the store because its job failed.
-    missing: HashSet<String>,
+    missing: HashSet<(Kind, String)>,
 }
 
 impl Run {
@@ -632,7 +675,7 @@ impl Run {
             Outcome::NeedsArchive(reason) | Outcome::Failed(reason) => {
                 log(&format!("FAILED {} / {}: {reason}", job.family, job.label));
                 self.totals.failed += 1;
-                self.missing.insert(job.sha256.clone());
+                self.missing.insert((job.kind, job.sha256.clone()));
                 self.failures.push(Failure {
                     family: job.family.clone(),
                     file: job.label.clone(),
@@ -748,6 +791,9 @@ fn unpack_group(
         };
         outcomes[n] = got.and_then(|body| {
             check_body(job, body.len() as u64, &sha256_hex(&body))?;
+            if job.kind == Kind::File && !craft_font_store::is_font(&body) {
+                return Err("the file is not a font, or a damaged one".into());
+            }
             store.put_with(job.kind, &job.sha256, |file| {
                 file.write_all(&body).map_err(|e| e.to_string())
             })
@@ -796,42 +842,54 @@ fn download_archive(
     got.ok_or(last)
 }
 
-/// Reads `removed.json` and deletes the blobs it lists. A mirror without the file has no
-/// removals. One that can't be read leaves the list of the generation `current` points to in
-/// force, with a warning, so a network failure doesn't lift a takedown.
+/// Reads `removed.json`, stores the list where servers read it whatever generation they serve,
+/// and returns it. A mirror without the file has no removals unless one was read before; one that
+/// can't be read leaves the lists already in force (the volume's and the current generation's),
+/// with a warning, so a network failure or a vanished file doesn't lift a takedown.
 fn read_removed(
     cfg: &Config,
     store: &Store,
     fetch: &dyn Fetch,
     log: &(dyn Fn(&str) + Sync),
     warnings: &mut Vec<String>,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, String> {
     let urls = removed::urls(&cfg.removed_repo, &cfg.removed_ref);
-    match removed::fetch(fetch, &urls) {
+    let previous = previous_removed(store);
+    let mut keep = |why: String| {
+        let warning = format!(
+            "removed.json: {why}; the {} files already removed stay removed",
+            previous.len()
+        );
+        log(&format!("WARNING {warning}"));
+        warnings.push(warning);
+        previous.clone()
+    };
+    let list = match removed::fetch(fetch, &urls) {
         Ok(Some(list)) => list,
-        Ok(None) => {
+        Ok(None) if previous.is_empty() => {
             log("removed.json: the mirror has none");
-            BTreeSet::new()
+            return Ok(BTreeSet::new());
         }
-        Err(e) => {
-            let previous = current_removed(store);
-            let warning = format!(
-                "removed.json could not be read ({e}); the {} files of the current generation's list stay removed",
-                previous.len()
-            );
-            log(&format!("WARNING {warning}"));
-            warnings.push(warning);
-            previous
-        }
+        Ok(None) => keep("the mirror has none any more".into()),
+        Err(e) => keep(format!("could not be read ({e})")),
+    };
+    if list != previous {
+        write_json(&store.removed_path(), &list, false)?;
     }
+    Ok(list)
 }
 
-/// The list in the generation `current` points to; empty without one.
-fn current_removed(store: &Store) -> BTreeSet<String> {
-    std::fs::read(store.current_link().join(removed::FILE))
-        .ok()
-        .and_then(|bytes| removed::parse(&bytes).ok())
-        .unwrap_or_default()
+/// The list on the volume and the one in the generation `current` points to, together.
+fn previous_removed(store: &Store) -> BTreeSet<String> {
+    let read = |path: PathBuf| {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| removed::parse(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let mut list = read(store.removed_path());
+    list.extend(read(store.current_link().join(removed::FILE)));
+    list
 }
 
 /// The sources the generation `current` points to was built from.
@@ -874,7 +932,7 @@ pub fn run(
         sources.indexes.len()
     ));
     let mut warnings = Vec::new();
-    let removed = read_removed(cfg, &store, fetch, log, &mut warnings);
+    let removed = read_removed(cfg, &store, fetch, log, &mut warnings)?;
     let mut removed_deleted = 0;
     for sha in &removed {
         match store.remove(sha) {
@@ -915,10 +973,12 @@ pub fn run(
     let jobs = jobs.jobs;
     let found = run_jobs(&jobs, &store, fetch, cfg.tuning.verify, log);
     // A file the run could not store, or that was taken down, has no face in the generation.
-    faces.retain(|f| !found.missing.contains(&f.sha256) && !removed.contains(&f.sha256));
+    faces.retain(|f| {
+        !found.missing.contains(&(Kind::File, f.sha256.clone())) && !removed.contains(&f.sha256)
+    });
     let licences: BTreeSet<String> = jobs
         .iter()
-        .filter(|j| j.kind == Kind::Licence && !found.missing.contains(&j.sha256))
+        .filter(|j| j.kind == Kind::Licence && !found.missing.contains(&(j.kind, j.sha256.clone())))
         .map(|j| j.sha256.clone())
         .collect();
     failures.extend(found.failures);
@@ -1001,7 +1061,7 @@ fn build_or_refuse(
         return write_json(&store.failed_manifest_path(), manifest, true);
     }
     if !tuning.force
-        && let Some(name) = unchanged_generation(store, manifest, build.removed)
+        && let Some(name) = unchanged_generation(store, manifest, build)
     {
         log(&format!("unchanged: current -> {name} stays"));
         manifest.generation = Some(name);
@@ -1014,17 +1074,27 @@ fn build_or_refuse(
 
 /// The generation `current` points to, when it exists, holds this index commit, sources, failures
 /// and removal list and a `faces.json`, and this run fetched nothing new.
-fn unchanged_generation(
-    store: &Store,
-    manifest: &Manifest,
-    removed: &BTreeSet<String>,
-) -> Option<String> {
+fn unchanged_generation(store: &Store, manifest: &Manifest, build: &Build<'_>) -> Option<String> {
+    let removed = build.removed;
     if manifest.totals.fetched != 0 {
         return None;
     }
     let name = store.current_generation()?;
     let dir = store.generation_dir(&name);
-    if !dir.join(FACES).is_file() {
+    // The same faces and licence files: two sources can name one family and file with different
+    // hashes, and which of them is available can change without a download.
+    let record: faces::Faces =
+        serde_json::from_slice(&std::fs::read(dir.join(FACES)).ok()?).ok()?;
+    let now: BTreeSet<&str> = build.faces.iter().map(|f| f.sha256.as_str()).collect();
+    if record
+        .faces
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        != now
+        || record.licences.iter().collect::<BTreeSet<_>>()
+            != build.licences.iter().collect::<BTreeSet<_>>()
+    {
         return None;
     }
     let kept = std::fs::read(dir.join(removed::FILE))
@@ -1289,6 +1359,27 @@ mod tests {
             let mut pairs = without(key);
             pairs.push((key, bad.to_string()));
             assert!(lookup(&pairs).is_err(), "{key}={bad}");
+        }
+    }
+
+    #[test]
+    fn the_service_is_recognised_in_every_spelling_of_its_origin() {
+        let own = origin("https://fonts.artcraft.build");
+        for same in [
+            "https://fonts.artcraft.build/v1/files/{sha256}",
+            "HTTPS://Fonts.ArtCraft.Build:443/v1/files/x",
+            "https://fonts.artcraft.build./v1/files/x",
+            "https://user@fonts.artcraft.build/x",
+        ] {
+            assert_eq!(origin(same), own, "{same}");
+        }
+        for other in [
+            "https://fonts.artcraft.build:8443/x",
+            "http://fonts.artcraft.build/x",
+            "https://fonts.artcraft.build.evil.example/x",
+            "https://raw.githubusercontent.com/a/b/c/d",
+        ] {
+            assert_ne!(origin(other), own, "{other}");
         }
     }
 

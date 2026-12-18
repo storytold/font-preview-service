@@ -6,6 +6,7 @@
 //! <root>/gen-<index commit>-<n>/manifest.json       a clean sync's manifest and precompute report
 //! <root>/gen-<index commit>-<n>/static/<sha256>/<inst>.woff2
 //!                                                    static subsets (`sample`, `ascii`, `var`)
+//! <root>/removed.json                                the takedown list, whatever the generation
 //! <root>/gen-<index commit>-<n>/removed.json        sha256 of every file the mirror took down
 //! <root>/current -> gen-<index commit>-<n>           the generation servers read
 //! <root>/manifest.failed.json                        report of the last sync with fetch failures
@@ -108,6 +109,12 @@ impl Store {
         std::os::unix::fs::symlink(name, &tmp)?;
         fs::rename(&tmp, self.current_link())?;
         fs::File::open(&self.root)?.sync_all()
+    }
+
+    /// The takedown list the servers read whatever generation they serve: `sync` writes it as soon
+    /// as it has read the mirror's list, so a refused switch does not delay a takedown.
+    pub fn removed_path(&self) -> PathBuf {
+        self.root.join(crate::removed::FILE)
     }
 
     pub fn failed_manifest_path(&self) -> PathBuf {
@@ -274,7 +281,13 @@ impl Store {
         fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         let tmp = dir.join(format!(".{sha256}.{}.tmp", std::process::id()));
         let result = (|| {
-            let mut file = fs::File::create(&tmp).map_err(|e| format!("writing failed: {e}"))?;
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|e| format!("writing failed: {e}"))?;
             fill(&mut file)?;
             file.sync_all()
                 .and_then(|()| fs::rename(&tmp, &path))

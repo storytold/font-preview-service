@@ -32,6 +32,7 @@ The binary never reads the font sets baked into the image. It serves whatever
 ```
 $FONTS_DIR/
   current -> gen-<index commit>-<n>   symlink, switched atomically
+  removed.json                        takedown list; servers re-read it every 30 s, whatever the generation
   files/<sha256>                      every font the index lists
   licences/<sha256>                   their licence, notice and extra files (FONTLOG, AUTHORS)
   gen-.../static/<sha256>/<inst>.woff2  precomputed subsets
@@ -88,7 +89,8 @@ Behaviour worth knowing:
   current generation serves: its failure keeps `current` and the run exits 1, so a
   network error cannot take that source out.
 - **Takedowns.** Each run reads `removed.json` (a JSON array of sha256) from the
-  mirror repository, deletes those blobs, leaves them out of the generation and
+  mirror repository, writes it to `removed.json` on the volume (so a refused switch
+  does not delay it), deletes those blobs, leaves them out of the generation and
   stores the list in it. The server answers `410` for them on `/v1/files`,
   `/v1/licences` and `/v1/faces`. A mirror with no `removed.json` has no removals;
   one that cannot be read leaves the current generation's list in force and adds

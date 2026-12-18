@@ -104,6 +104,9 @@ pub struct App {
     config: Config,
     store: Store,
     current: RwLock<Option<Arc<Generation>>>,
+    /// The takedown list `sync` keeps at the volume's root: it applies to every generation, and
+    /// changes without one being switched.
+    removed: RwLock<Arc<std::collections::HashSet<String>>>,
     last_error: Mutex<Option<String>>,
     /// Serialises reloads so an older load finishing last cannot replace a newer generation.
     reload_lock: Mutex<()>,
@@ -129,6 +132,7 @@ impl App {
         Ok(Arc::new(Self {
             store: Store::new(&config.fonts_dir),
             current: RwLock::new(None),
+            removed: RwLock::new(Arc::default()),
             last_error: Mutex::new(None),
             reload_lock: Mutex::new(()),
             faces: Lru::new(config.face_cache, config.face_cache_bytes),
@@ -176,6 +180,7 @@ impl App {
     /// Returns whether it switched. On failure the loaded generation stays; the error is logged
     /// when it differs from the previous one.
     pub fn reload(&self) -> Result<bool, String> {
+        self.refresh_removed();
         let result = self.try_reload();
         let mut last = self
             .last_error
@@ -192,6 +197,36 @@ impl App {
             Ok(_) => *last = None,
         }
         result
+    }
+
+    /// Whether the mirror took `sha256` down, by the volume's list or `generation`'s own.
+    pub fn is_removed(&self, generation: &Generation, sha256: &str) -> bool {
+        generation.removed.contains(sha256)
+            || self
+                .removed
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(sha256)
+    }
+
+    /// Re-reads the volume's takedown list. A missing or unreadable one leaves the list in force.
+    fn refresh_removed(&self) {
+        let Ok(bytes) = std::fs::read(self.store.removed_path()) else {
+            return;
+        };
+        match crate::removed::parse(&bytes) {
+            Ok(list) => {
+                let list: std::collections::HashSet<String> = list.into_iter().collect();
+                let mut held = self
+                    .removed
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if **held != list {
+                    *held = Arc::new(list);
+                }
+            }
+            Err(e) => eprintln!("{}: {e}", self.store.removed_path().display()),
+        }
     }
 
     fn try_reload(&self) -> Result<bool, String> {

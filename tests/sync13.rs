@@ -322,6 +322,43 @@ fn an_unreadable_index_of_a_served_source_keeps_the_current_generation() {
     assert_eq!(store.current_generation().unwrap(), before);
 }
 
+#[tokio::test]
+async fn a_takedown_applies_even_when_the_switch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = sync(&world(&[]), dir.path());
+    let before = first.generation.unwrap();
+    let app = app(dir.path());
+    let served = sha(ORBITRON);
+    let face = format!("/v1/faces/{served}/list/ascii.woff2");
+    assert_eq!(
+        status(&app, &format!("/v1/files/{served}")).await,
+        StatusCode::OK
+    );
+    assert_eq!(status(&app, &face).await, StatusCode::OK);
+
+    // The next sync reads a takedown of that font, but Google Fonts' index arrives damaged, so it
+    // keeps the old generation (which still holds the font's subsets).
+    let mut w = world(&[&served]);
+    let server = Arc::get_mut(&mut w.server).unwrap();
+    server
+        .files
+        .insert("indexes/google-fonts.json.gz".into(), b"damaged".to_vec());
+    server
+        .files
+        .insert("indexes/google-fonts.json".into(), b"damaged".to_vec());
+    let (m, _) = sync(&w, dir.path());
+    assert!(m.refused_switch.is_some(), "{m:?}");
+    assert_eq!(Store::new(dir.path()).current_generation().unwrap(), before);
+
+    // The running server picks the list up with its next poll, without a new generation.
+    assert!(!app.reload().unwrap());
+    assert_eq!(
+        status(&app, &format!("/v1/files/{served}")).await,
+        StatusCode::GONE
+    );
+    assert_eq!(status(&app, &face).await, StatusCode::GONE);
+}
+
 fn app(dir: &std::path::Path) -> Arc<App> {
     let app = App::new(Config::new(dir)).unwrap();
     assert!(app.reload().unwrap());

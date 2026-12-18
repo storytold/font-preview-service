@@ -299,7 +299,7 @@ async fn face(app: Arc<App>, sha: String, inst: String, want: Want, req: Parts) 
     let Some(generation) = app.generation() else {
         return not_ready();
     };
-    if generation.removed.contains(&sha) {
+    if app.is_removed(&generation, &sha) {
         return gone();
     }
     let Some(face) = generation.faces.get(&sha) else {
@@ -450,7 +450,7 @@ async fn licence(State(app): AppState, Path(sha): Path<String>, req: Parts) -> R
     let Some(generation) = app.generation() else {
         return not_ready();
     };
-    if generation.removed.contains(&sha) {
+    if app.is_removed(&generation, &sha) {
         return gone();
     }
     if !generation.licences.contains(&sha) {
@@ -509,7 +509,7 @@ async fn file(State(app): AppState, Path(sha): Path<String>, req: Parts) -> Resp
     let Some(generation) = app.generation() else {
         return not_ready();
     };
-    if generation.removed.contains(&sha) {
+    if app.is_removed(&generation, &sha) {
         return gone();
     }
     let Some(size) = generation.faces.get(&sha).map(|face| face.size) else {
