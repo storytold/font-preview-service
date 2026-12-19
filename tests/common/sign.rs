@@ -29,6 +29,29 @@ impl Key {
         Trust::new(REPO, vec![Signer::new(vec![self.public()])], vec![])
     }
 
+    /// A trust whose only CI signer is this key and whose only root signer is `root`.
+    pub fn trust_with_root(&self, root: &Key) -> Trust {
+        Trust::new(
+            REPO,
+            vec![Signer::new(vec![self.public()])],
+            vec![Signer::new(vec![root.public()])],
+        )
+    }
+
+    /// A key list file whose only CI signer is this key.
+    pub fn key_list(&self, serial: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "serial": serial,
+            "pin_floor": 0,
+            "ci_signers": [[{
+                "alg": Algorithm::SlhDsaSha2_128s.name(),
+                "key": STANDARD.encode(self.0.verifying_key().to_bytes()),
+            }]],
+        }))
+        .unwrap()
+    }
+
     /// The signature envelope over `message`.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         let sig = self.0.try_sign_with_context(message, &[], None).unwrap();

@@ -259,12 +259,16 @@ answer `404`.
 | 1 | Following failed: no release or record, a bad signature, an older record, a missing file or a refused sync. `current` and the record being served are as before; the reason is the last log line (`ERROR follow: …`) and stderr. A scheduled run tries again at its next start. |
 | 2 | Bad configuration. |
 
-`sync --follow --offline-ok` (for an init container) exits 0 instead of 1 when the release cannot be reached (network error, timeout, 5xx, rate limit) and `current` was built from a verified saved record that is at or above `INDEX_ISSUED`: it logs a `WARNING` and keeps serving. A record that is reached but refused, or a volume without such a generation, still exits 1.
+`sync --follow --offline-ok` is for the init container. When following fails for any reason (an unreachable release, a refused or rolled-back record, a key list that drops the saved record, a refused sync or switch) and `current` holds a generation built from a verified record at or above `INDEX_ISSUED`, it keeps that generation, logs `WARNING follow: …` with the reason and exits 0, so the pod starts. It exits 1 only when there is no such generation (an empty volume, or one on a plain `sync` of the pin).
 
-`SYNC_KEEP_ON_FAILURE` does not apply: a scheduled run reports its failure. The service holds
-no private key and cannot forge a record. Run `sync --follow` on a schedule (for example
-hourly) instead of plain `sync`: a plain `sync` moves `current` back to the pin. After
-pinning a new commit by hand, set `INDEX_ISSUED` to its record's `issued`.
+`SYNC_KEEP_ON_FAILURE` does not apply. The scheduled run (for example an hourly CronJob) is plain
+`sync --follow`, without `--offline-ok`, so every failure to follow exits 1 and keeps alerting.
+The service holds no private key and cannot forge a record. Run `sync --follow` on a schedule
+instead of plain `sync`: a plain `sync` moves `current` back to the pin. After pinning a new
+commit by hand, set `INDEX_ISSUED` to its record's `issued`.
+
+A follow run holds the same lock as `sync` from reading the saved record until the new one is
+saved, so two runs never overlap and `current` never moves back to an older record.
 
 ## Deployment
 

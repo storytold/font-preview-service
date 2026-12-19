@@ -10,11 +10,12 @@
 //! 3. syncs the record's commit exactly as `sync` does for the pin and switches `current`;
 //! 4. only then saves the record and its signature, which `/v1/index-pin.json` and `.sig` serve.
 //!
-//! Any failure keeps `current` and the record already served. The service holds no private key:
-//! it republishes signed bytes it has verified.
+//! Any failure keeps `current` and the record already served. The whole run holds the sync lock,
+//! so a run that fetched an older record cannot switch `current` back after another one moved it
+//! on. The service holds no private key: it republishes signed bytes it has verified.
 
 use crate::store::Store;
-use crate::sync::{Config, Fetch, lock, run};
+use crate::sync::{Config, Fetch, lock, run_locked};
 use craft_font_store::{
     Accepted, KEY_LIST, MAX_ENVELOPE_BYTES, MAX_KEY_LIST_BYTES, MAX_RECORD_BYTES, PIN_RECORD,
     SIGNATURE_SUFFIX, SignedError, SignedIndex, SignedRecord, Trust,
@@ -39,9 +40,11 @@ pub struct Options {
     /// seconds. A record at or below it is refused as older than the pin. Without it, a fresh
     /// volume accepts any record the keys sign.
     pub issued_floor: u64,
-    /// `--offline-ok`: when the release can't be reached (network error, timeout, 5xx, rate
-    /// limit) and `current` already holds a generation built from a verified record at or above
-    /// `issued_floor`, log a warning and succeed. A record that is reached but refused still fails.
+    /// `--offline-ok`, for an init container: when following fails for any reason (an
+    /// unreachable release, a refused or rolled-back record, a key list that drops the saved
+    /// record, a refused sync or switch) and `current` holds a generation built from a verified
+    /// record at or above `issued_floor`, log a warning and succeed. Without such a generation the
+    /// run still fails.
     pub offline_ok: bool,
 }
 
@@ -63,8 +66,9 @@ impl Options {
 /// How a follow run ended without an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Followed {
-    /// The release could not be reached; the generation built from a verified record stays.
-    Offline { issued: u64 },
+    /// `--offline-ok`: following failed (the reason is logged as a warning) and `current` still
+    /// holds the generation built from the verified record issued at `issued`.
+    Kept { issued: u64 },
     /// The mirror already served the newest record.
     UpToDate { issued: u64 },
     /// A newer record was synced and `current` switched to it.
@@ -141,56 +145,20 @@ fn release_url(repo: &str, file: &str) -> String {
     format!("https://github.com/{repo}/releases/latest/download/{file}")
 }
 
-/// Why a follow run failed.
-enum Failure {
-    /// The release could not be reached: a network error, timeout, 5xx or rate limit.
-    Unreachable(String),
-    /// Anything else: nothing to follow, a refused record, a failed sync.
-    Refused(String),
-}
-
-impl From<String> for Failure {
-    fn from(e: String) -> Self {
-        Self::Refused(e)
-    }
-}
-
-impl Failure {
-    fn message(&self) -> &str {
-        match self {
-            Self::Unreachable(e) | Self::Refused(e) => e,
-        }
-    }
-
-    /// A fetch error as `Fetch::get` words it: `HTTP <code>`, `timed out` or a transport error.
-    fn fetch(e: String) -> Self {
-        let code = e.rsplit("HTTP ").next().filter(|_| e.contains("HTTP "));
-        let code: Option<u16> = code.and_then(|c| c.trim().parse().ok());
-        match code {
-            Some(code) if code != 403 && code != 408 && code != 429 && code < 500 => {
-                Self::Refused(e)
-            }
-            _ => Self::Unreachable(e),
-        }
-    }
-}
-
 /// A file of the latest release with its signature: `None` when the release has no such file.
 fn fetch_signed(
     fetch: &dyn Fetch,
     repo: &str,
     name: &str,
     max: u64,
-) -> Result<Option<Signed>, Failure> {
+) -> Result<Option<Signed>, String> {
     let get = |file: &str, max: u64| {
         let url = release_url(repo, file);
-        fetch
-            .get(&url, max)
-            .map_err(|e| Failure::fetch(format!("{url}: {e}")))
+        fetch.get(&url, max).map_err(|e| format!("{url}: {e}"))
     };
     let bytes = match get(name, max) {
         Ok(bytes) => bytes,
-        Err(Failure::Refused(e)) if e.ends_with("HTTP 404") => return Ok(None),
+        Err(e) if e.ends_with("HTTP 404") => return Ok(None),
         Err(e) => return Err(e),
     };
     let signature = get(
@@ -207,8 +175,8 @@ fn unix_now() -> u64 {
 }
 
 /// Follows the latest signed record. `trust` holds the keys (`Trust::compiled()` in production),
-/// `now` is the clock in Unix seconds. `Err` is a failure to follow: `current` and the served
-/// record are as before.
+/// `now` is the clock in Unix seconds. `Err` is a failure to follow; with `--offline-ok` it is
+/// one only when `current` holds no generation built from a verified record.
 pub fn follow(
     cfg: &Config,
     options: &Options,
@@ -217,39 +185,66 @@ pub fn follow(
     now: u64,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Followed, String> {
-    match follow_online(cfg, options, trust, fetch, now, log) {
+    if cfg.repo != trust.repo() {
+        return Err(format!(
+            "INDEX_REPO `{}` is not the repository whose keys are compiled in (`{}`)",
+            cfg.repo,
+            trust.repo()
+        ));
+    }
+    let store = Store::new(&cfg.fonts_dir);
+    let trust = trust
+        .clone()
+        .with_floor(options.issued_floor.max(trust.floor()));
+    // One run at a time, from reading the saved record through the switch and saving the new
+    // one: a run that fetched an older record cannot switch `current` back after another run
+    // moved it on, and a plain `sync` waits too.
+    let _lock = lock(&store, log)?;
+    let (mut state, problems) = saved_state(&store, &trust);
+    for problem in problems {
+        log(&format!("WARNING follow: saved file dropped: {problem}"));
+    }
+    // What `current` holds before this run changes anything: a key list that drops the saved
+    // record does not make the generation already built from it unverified for this run.
+    let mut verified = verified_current(&store, &state, options.issued_floor, log);
+    match follow_locked(cfg, &trust, &mut state, &mut verified, fetch, now, log) {
         Ok(followed) => Ok(followed),
-        Err(Failure::Unreachable(e)) if options.offline_ok => {
-            match verified_current(cfg, options, trust, log) {
-                Some(issued) => {
+        Err(e) if options.offline_ok => {
+            let current = store.current_generation();
+            match verified.filter(|v| current.as_deref() == Some(v.generation.as_str())) {
+                Some(Verified { issued, .. }) => {
                     log(&format!(
                         "WARNING follow: {e}; keeping the generation built from the record issued {issued}"
                     ));
-                    Ok(Followed::Offline { issued })
+                    Ok(Followed::Kept { issued })
                 }
                 None => Err(format!(
                     "{e}; no generation built from a verified record to keep"
                 )),
             }
         }
-        Err(e) => Err(e.message().to_owned()),
+        Err(e) => Err(e),
     }
 }
 
-/// The `issued` of the saved record when `current` was built from it and it is not below the
-/// pin's floor.
+/// The generation `current` points to, built from a verified record.
+#[derive(Clone, Debug)]
+struct Verified {
+    generation: String,
+    /// The record's `issued`.
+    issued: u64,
+}
+
+/// The generation `current` points to, when it was built from the saved record in `state` and
+/// that record is not below the pin's floor.
 fn verified_current(
-    cfg: &Config,
-    options: &Options,
-    trust: &Trust,
+    store: &Store,
+    state: &SignedIndex,
+    issued_floor: u64,
     log: &(dyn Fn(&str) + Sync),
-) -> Option<u64> {
-    let store = Store::new(&cfg.fonts_dir);
-    let trust = trust
-        .clone()
-        .with_floor(options.issued_floor.max(trust.floor()));
-    let (state, _) = saved_state(&store, &trust);
+) -> Option<Verified> {
     let record = &state.record()?.value;
+    let generation = store.current_generation()?;
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(store.current_manifest_path()).ok()?).ok()?;
     let built_from = manifest["index_commit"] == record.commit.as_str()
@@ -257,34 +252,25 @@ fn verified_current(
     if !built_from {
         log("follow: current was not built from the saved record");
     }
-    (built_from && record.issued >= options.issued_floor).then_some(record.issued)
+    (built_from && record.issued >= issued_floor).then_some(Verified {
+        generation,
+        issued: record.issued,
+    })
 }
 
-fn follow_online(
+/// The follow run proper; the caller holds the sync lock. `verified` moves on to the new
+/// generation once `current` is switched to a verified record.
+fn follow_locked(
     cfg: &Config,
-    options: &Options,
     trust: &Trust,
+    state: &mut SignedIndex,
+    verified: &mut Option<Verified>,
     fetch: &dyn Fetch,
     now: u64,
     log: &(dyn Fn(&str) + Sync),
-) -> Result<Followed, Failure> {
-    if cfg.repo != trust.repo() {
-        return Err(Failure::Refused(format!(
-            "INDEX_REPO `{}` is not the repository whose keys are compiled in (`{}`)",
-            cfg.repo,
-            trust.repo()
-        )));
-    }
+) -> Result<Followed, String> {
     let store = Store::new(&cfg.fonts_dir);
-    let trust = trust
-        .clone()
-        .with_floor(options.issued_floor.max(trust.floor()));
-    let (mut state, problems) = saved_state(&store, &trust);
-    for problem in problems {
-        log(&format!("WARNING follow: saved file dropped: {problem}"));
-    }
-
-    update_key_list(&store, &trust, &mut state, fetch, &cfg.repo, log)?;
+    update_key_list(&store, trust, state, fetch, &cfg.repo, log)?;
     let keys = state.key_list().map(|k| k.value.clone());
 
     // A release can land between the two requests, so the record and signature may not match: one
@@ -299,7 +285,7 @@ fn follow_online(
             .verify_record(&bytes, &signature, keys.as_ref(), now)
             .and_then(|record| {
                 let mut next = state.clone();
-                next.accept_record(&trust, &bytes, &signature, now)
+                next.accept_record(trust, &bytes, &signature, now)
                     .map(|accepted| (record, accepted))
             });
         match checked {
@@ -307,7 +293,7 @@ fn follow_online(
             Err(SignedError::NotSigned) if attempt == 1 => {
                 log("follow: the record's signature does not match it; fetching it again");
             }
-            Err(e) => return Err(format!("the latest record is refused: {e}").into()),
+            Err(e) => return Err(format!("the latest record is refused: {e}")),
         }
     };
     log(&format!(
@@ -323,18 +309,24 @@ fn follow_online(
         ..cfg.clone()
     };
     let manifest =
-        run(&target, fetch, log).map_err(|e| format!("syncing {}: {e}", record.commit))?;
+        run_locked(&target, fetch, log).map_err(|e| format!("syncing {}: {e}", record.commit))?;
     if !manifest.serving() {
-        return Err(Failure::Refused(format!(
+        return Err(format!(
             "syncing {}: {}; `current` is unchanged",
             record.commit,
             manifest
                 .refused_switch
                 .as_deref()
                 .unwrap_or("no generation")
-        )));
+        ));
     }
-    save_record(&store, &trust, &bytes, &signature, now, log)?;
+    *verified = store.current_generation().map(|generation| Verified {
+        generation,
+        issued: record.issued,
+    });
+    // The record was accepted against the saved state read under the lock this run still holds,
+    // so nothing newer was saved since.
+    write_pair(&saved_path(&store, SAVED_RECORD), &bytes, &signature)?;
     Ok(if accepted == Accepted::Newer || !manifest.unchanged {
         Followed::Moved {
             issued: record.issued,
@@ -348,7 +340,8 @@ fn follow_online(
 }
 
 /// Fetches the root-signed key list when the release has one and keeps it when it is newer than
-/// the saved one. A list that is refused is logged and the saved one stays in force.
+/// the saved one. A list that is refused is logged and the saved one stays in force. The caller
+/// holds the sync lock.
 fn update_key_list(
     store: &Store,
     trust: &Trust,
@@ -356,7 +349,7 @@ fn update_key_list(
     fetch: &dyn Fetch,
     repo: &str,
     log: &(dyn Fn(&str) + Sync),
-) -> Result<(), Failure> {
+) -> Result<(), String> {
     let Some((bytes, signature)) = fetch_signed(fetch, repo, KEY_LIST, MAX_KEY_LIST_BYTES as u64)?
     else {
         return Ok(());
@@ -365,7 +358,6 @@ fn update_key_list(
         Ok((Accepted::Unchanged, _)) => {}
         Ok((Accepted::Newer, dropped)) => {
             log("follow: a newer key list is in force");
-            let _lock = lock(store, log)?;
             write_pair(&saved_path(store, SAVED_KEYS), &bytes, &signature)?;
             if let Some(reason) = dropped {
                 log(&format!(
@@ -390,23 +382,6 @@ fn update_key_list(
     Ok(())
 }
 
-/// Saves the record for serving, unless a newer one was saved since this run read the state.
-fn save_record(
-    store: &Store,
-    trust: &Trust,
-    bytes: &[u8],
-    signature: &[u8],
-    now: u64,
-    log: &(dyn Fn(&str) + Sync),
-) -> Result<(), String> {
-    let _lock = lock(store, log)?;
-    let (mut state, _) = saved_state(store, trust);
-    match state.accept_record(trust, bytes, signature, now) {
-        Ok(_) => write_pair(&saved_path(store, SAVED_RECORD), bytes, signature),
-        Err(e) => Err(format!("not saving the record: {e}")),
-    }
-}
-
 /// The `record` fields the server compares with its generation.
 pub fn record_head(bytes: &[u8]) -> Option<SignedRecord> {
     #[derive(Deserialize)]
@@ -428,8 +403,9 @@ pub fn record_head(bytes: &[u8]) -> Option<SignedRecord> {
 }
 
 /// The `sync --follow` subcommand. Returns the process exit code: 0 when the mirror serves the
-/// newest record (already, or after moving to it), 1 when it could not follow (the generation
-/// and record in use stay), 2 for bad configuration.
+/// newest record (already, or after moving to it), or with `--offline-ok` when it could not
+/// follow but `current` holds a generation built from a verified record; 1 when it could not
+/// follow (the generation and record in use stay); 2 for bad configuration.
 pub fn main() -> i32 {
     let get = |k: &str| std::env::var(k).ok();
     let (cfg, options) =
@@ -453,8 +429,8 @@ pub fn main() -> i32 {
         unix_now(),
         &log,
     ) {
-        Ok(Followed::Offline { issued }) => {
-            println!("follow: release not reachable; serving the record issued {issued}");
+        Ok(Followed::Kept { issued }) => {
+            println!("follow: not followed; serving the generation of the record issued {issued}");
             0
         }
         Ok(Followed::UpToDate { issued }) => {

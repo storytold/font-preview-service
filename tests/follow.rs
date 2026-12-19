@@ -67,6 +67,8 @@ struct World {
     stale_signature: Mutex<Option<Vec<u8>>>,
     /// The release answers 503.
     down: std::sync::atomic::AtomicBool,
+    /// Requests made to the release.
+    release_requests: std::sync::atomic::AtomicUsize,
     /// Whether the volume held a served record when the newer index was first read.
     saved_when_syncing: Mutex<Vec<bool>>,
     volume: std::path::PathBuf,
@@ -82,6 +84,7 @@ impl World {
             release: Mutex::default(),
             stale_signature: Mutex::default(),
             down: std::sync::atomic::AtomicBool::new(false),
+            release_requests: std::sync::atomic::AtomicUsize::new(0),
             saved_when_syncing: Mutex::default(),
             volume: volume.to_path_buf(),
         }
@@ -111,9 +114,13 @@ impl World {
     }
 
     fn follow(&self, options: &Options) -> Result<Followed, String> {
+        self.follow_trusting(options, &trust())
+    }
+
+    fn follow_trusting(&self, options: &Options, trust: &Trust) -> Result<Followed, String> {
         let mut cfg = self.config();
         cfg.commit = PIN.into();
-        follow(&cfg, options, &trust(), self, NOW, &|_| {})
+        follow(&cfg, options, trust, self, NOW, &|_| {})
     }
 
     fn served(&self) -> Option<Vec<u8>> {
@@ -130,6 +137,8 @@ impl Fetch for World {
         if let Some(name) = url.strip_prefix(&format!(
             "https://github.com/{REPO}/releases/latest/download/"
         )) {
+            self.release_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.down.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("HTTP 503".into());
             }
@@ -412,7 +421,7 @@ fn an_unreachable_release_keeps_a_generation_built_from_a_verified_record() {
     assert!(world.follow(&Options::default()).is_err(), "off by default");
     assert_eq!(
         world.follow(&OFFLINE_OK).unwrap(),
-        Followed::Offline { issued: 2000 }
+        Followed::Kept { issued: 2000 }
     );
     assert_kept(&world, &current, Some(&newer));
 
@@ -445,4 +454,95 @@ fn an_unreachable_release_without_a_verified_generation_fails() {
         .store(false, std::sync::atomic::Ordering::Relaxed);
     world.publish(&record(NEWER, world.newer_sha(), 2000), &keys().1);
     assert!(world.follow(&OFFLINE_OK).is_err());
+}
+
+#[test]
+fn offline_ok_keeps_a_verified_generation_on_any_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    let (current, newer) = followed_newer(&world);
+    let kept = || {
+        assert_eq!(
+            world.follow(&OFFLINE_OK).unwrap(),
+            Followed::Kept { issued: 2000 }
+        );
+        assert_kept(&world, &current, Some(&newer));
+    };
+
+    // A record signed by a key the service does not trust.
+    world.publish(&record(NEWER, world.newer_sha(), 3000), &keys().1);
+    assert!(world.follow(&Options::default()).is_err(), "off by default");
+    kept();
+
+    // The release goes back to an older record.
+    world.publish_signed(&record(PIN, world.pin_sha(), 1000));
+    assert!(world.follow(&Options::default()).is_err());
+    kept();
+
+    // A newer record whose sync fails: its sha is not the index's `sources.json`.
+    world.publish_signed(&record(NEWER, &"0".repeat(64), 3000));
+    assert!(world.follow(&Options::default()).is_err());
+    kept();
+
+    // No record at all.
+    world.release.lock().unwrap().clear();
+    assert!(world.follow(&Options::default()).is_err());
+    kept();
+}
+
+#[test]
+fn offline_ok_keeps_a_verified_generation_when_a_key_list_drops_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    let (current, _) = followed_newer(&world);
+
+    // The root replaces the CI key that signed the saved record, and the release still holds
+    // that record.
+    let (ci, other) = keys();
+    let trust = ci.trust_with_root(other);
+    let list = other.key_list(1);
+    {
+        let mut release = world.release.lock().unwrap();
+        release.insert("index-keys.json.sig".into(), other.sign(&list));
+        release.insert("index-keys.json".into(), list);
+    }
+    assert_eq!(
+        world.follow_trusting(&OFFLINE_OK, &trust).unwrap(),
+        Followed::Kept { issued: 2000 }
+    );
+    assert_kept(&world, &current, None);
+
+    // The next run finds no verified record for the generation, so it fails.
+    assert!(world.follow_trusting(&OFFLINE_OK, &trust).is_err());
+    assert_eq!(world.current(), current);
+}
+
+#[test]
+fn a_follow_run_waits_for_the_sync_lock_before_reading_the_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    world.publish_signed(&record(NEWER, world.newer_sha(), 2000));
+
+    // Another sync or follow run holds the lock.
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(".sync.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| world.follow(&Options::default()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            world
+                .release_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nothing is read while another run holds the lock"
+        );
+        held.unlock().unwrap();
+        assert!(matches!(run.join().unwrap(), Ok(Followed::Moved { .. })));
+    });
 }
