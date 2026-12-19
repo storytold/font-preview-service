@@ -1315,7 +1315,7 @@ const KEPT_GENERATIONS: usize = 2;
 
 /// Takes an exclusive lock on `FONTS_DIR/.sync.lock`, waiting for another sync to release it, and
 /// holds it until the returned file is dropped.
-fn lock(store: &Store, log: &(dyn Fn(&str) + Sync)) -> Result<std::fs::File, String> {
+pub(crate) fn lock(store: &Store, log: &(dyn Fn(&str) + Sync)) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(store.root())
         .map_err(|e| format!("creating {}: {e}", store.root().display()))?;
     let path = store.root().join(".sync.lock");

@@ -41,6 +41,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/v1/manifest.json", get(manifest))
+        .route("/v1/index-pin.json", get(index_pin))
+        .route("/v1/index-pin.json.sig", get(index_pin_signature))
         .route("/v1/files/{sha256}", get(file))
         .route("/v1/licences/{sha256}", get(licence))
         .route("/v1/faces/{sha256}/{inst}/sample-{file}", get(sample))
@@ -142,6 +144,34 @@ async fn manifest(State(app): AppState) -> Response {
         generation.manifest.clone(),
     )
         .into_response()
+}
+
+/// The signed record of the index this server serves (see [`App::signed_pin`]), as the exact bytes
+/// that were signed. Not cached for long: a new record follows a sync.
+fn signed_pin_response(app: &App, signature: bool) -> Response {
+    let Some((record, envelope)) = app.signed_pin() else {
+        return not_found();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "max-age=60"),
+        ],
+        if signature { envelope } else { record },
+    )
+        .into_response()
+}
+
+async fn index_pin(State(app): AppState) -> Response {
+    tokio::task::spawn_blocking(move || signed_pin_response(&app, false))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"))
+}
+
+async fn index_pin_signature(State(app): AppState) -> Response {
+    tokio::task::spawn_blocking(move || signed_pin_response(&app, true))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"))
 }
 
 /// Whether `If-None-Match` names `etag` (weak comparison, as RFC 9110 asks for this header).

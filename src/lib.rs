@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod faces;
+pub mod follow;
 pub mod index12;
 pub mod precompute;
 pub mod removed;

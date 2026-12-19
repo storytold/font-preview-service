@@ -17,6 +17,9 @@ pub struct Generation {
     pub licences: HashSet<String>,
     /// The sha256 of every file the mirror took down: `410`, never `404`.
     pub removed: HashSet<String>,
+    /// The index commit and `sources.json` sha256 the generation was built from.
+    pub index_commit: String,
+    pub sources_sha256: String,
     /// The `/v1/manifest.json` body.
     pub manifest: Bytes,
 }
@@ -148,6 +151,8 @@ pub fn load(store: &Store, name: &str, limits: &Limits) -> Result<Generation, St
         faces: out,
         licences: record.licences.into_iter().collect(),
         removed: removed.into_iter().collect(),
+        index_commit: head.index_commit,
+        sources_sha256: head.sources_sha256,
         manifest: Bytes::from(serde_json::to_vec(&manifest).map_err(|e| e.to_string())?),
     })
 }

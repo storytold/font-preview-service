@@ -1,9 +1,19 @@
 fn main() {
-    let code = match std::env::args().nth(1).as_deref() {
-        None => font_preview_service::server::main(),
-        Some("sync") => font_preview_service::sync::main(),
-        Some(other) => {
-            eprintln!("unknown command `{other}`; use `sync` or no argument to run the server");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => font_preview_service::server::main(),
+        ["sync"] => font_preview_service::sync::main(),
+        ["sync", "--follow"] => font_preview_service::follow::main(),
+        _ => {
+            eprintln!(
+                "unknown command `{}`; use `sync`, `sync --follow` or no argument to run the server",
+                args.join(" ")
+            );
             2
         }
     };

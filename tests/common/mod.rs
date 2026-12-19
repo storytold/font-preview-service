@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod sign;
+
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
