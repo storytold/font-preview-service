@@ -240,9 +240,10 @@ see its `docs/signing.md`). A follow run:
    verifies it with craft-font-store, against the keys compiled into the build. A record whose
    signature does not match the file (a release landed between the two requests) is fetched
    once more;
-2. refuses a record whose `issued` is not above the one the volume serves, or is at or below
-   `INDEX_ISSUED`, the deployment pin's own record and the floor of a fresh volume (without it,
-   a fresh volume takes any record the keys sign);
+2. refuses a record whose `issued` is below the one the volume serves or below `INDEX_ISSUED`,
+   the deployment pin's own record and the floor of a fresh volume (without it, a fresh volume
+   takes any record the keys sign). A record at that `issued` is taken as the one already
+   served;
 3. runs the same sync as above for the record's commit and `sources.json` hash, and switches
    `current`;
 4. only then saves the record and its signature (`FONTS_DIR/index-pin.json.saved`).
@@ -256,8 +257,8 @@ answer `404`.
 | Exit | Meaning |
 | --- | --- |
 | 0 | The mirror serves the newest record: it was already, or it was synced and switched to now. |
-| 1 | Following failed: no release or record, a bad signature, an older record, a missing file or a refused sync. `current` and the record being served are as before; the reason is the last log line (`ERROR follow: …`) and stderr. A scheduled run tries again at its next start. |
-| 2 | Bad configuration. |
+| 1 | Following failed: no release or record, a bad signature, an older record, a missing file or a refused sync. `current` and the record being served are as before; the reason is the last log line (`ERROR follow: …`) and stderr. The one exception: when `current` was switched to the new record's generation and only saving the record failed, the line says so (`current now serves …, but its record could not be saved`) and `/v1/index-pin.json` answers `404` until the next run. A scheduled run tries again at its next start. |
+| 2 | Bad configuration, including an `INDEX_REPO` that is not the repository whose keys are compiled in. |
 
 `sync --follow --offline-ok` is for the init container. When following fails for any reason (an unreachable release, a refused or rolled-back record, a key list that drops the saved record, a refused sync or switch) and `current` holds a generation built from a verified record at or above `INDEX_ISSUED`, it keeps that generation, logs `WARNING follow: …` with the reason and exits 0, so the pod starts. It exits 1 only when there is no such generation (an empty volume, or one on a plain `sync` of the pin).
 

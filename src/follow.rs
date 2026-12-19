@@ -5,8 +5,9 @@
 //!
 //! 1. reads the key list and the record from the repository's latest release and verifies them
 //!    with the compiled-in keys (craft-font-store's [`Trust`]);
-//! 2. refuses a record that is not newer than the one the volume serves, or older than
-//!    `INDEX_ISSUED` (the deployment pin's own record: the floor of a fresh volume);
+//! 2. refuses a record older than the one the volume serves or than `INDEX_ISSUED` (the
+//!    deployment pin's own record: the floor of a fresh volume); a record at that `issued` is
+//!    taken as the one already served;
 //! 3. syncs the record's commit exactly as `sync` does for the pin and switches `current`;
 //! 4. only then saves the record and its signature, which `/v1/index-pin.json` and `.sig` serve.
 //!
@@ -37,8 +38,9 @@ pub const SAVED_KEYS: &str = "index-keys.json.saved";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// `INDEX_ISSUED`, optional: the `issued` of the deployment pin's signed record, in Unix
-    /// seconds. A record at or below it is refused as older than the pin. Without it, a fresh
-    /// volume accepts any record the keys sign.
+    /// seconds. A record below it is refused as older than the pin; one at it is the pin's own
+    /// record, taken as already served. Without it, a fresh volume accepts any record the keys
+    /// sign.
     pub issued_floor: u64,
     /// `--offline-ok`, for an init container: when following fails for any reason (an
     /// unreachable release, a refused or rolled-back record, a key list that drops the saved
@@ -174,9 +176,52 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Refuses an `INDEX_REPO` other than the repository whose keys `trust` holds: a configuration
+/// error that no retry clears.
+pub fn check_repo(cfg: &Config, trust: &Trust) -> Result<(), String> {
+    if cfg.repo == trust.repo() {
+        return Ok(());
+    }
+    Err(format!(
+        "INDEX_REPO `{}` is not the repository whose keys are compiled in (`{}`)",
+        cfg.repo,
+        trust.repo()
+    ))
+}
+
+/// Why a follow run failed, and whether `current` had already moved to the record's generation.
+struct Failed {
+    message: String,
+    switched: bool,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            switched: false,
+        }
+    }
+}
+
+impl Failed {
+    /// The message with what stays in force: `current` and the record served, unless the run had
+    /// switched `current` already (its message says what holds then).
+    fn report(self) -> String {
+        if self.switched {
+            self.message
+        } else {
+            format!("{}; the generation and record in use stay", self.message)
+        }
+    }
+}
+
 /// Follows the latest signed record. `trust` holds the keys (`Trust::compiled()` in production),
 /// `now` is the clock in Unix seconds. `Err` is a failure to follow; with `--offline-ok` it is
-/// one only when `current` holds no generation built from a verified record.
+/// one only when `current` holds no generation built from a verified record. Its message says
+/// what stays in force: `current` and the record served, except when the new record's
+/// generation was switched to and only saving the record failed (the record is then not served
+/// until the next run).
 pub fn follow(
     cfg: &Config,
     options: &Options,
@@ -185,13 +230,7 @@ pub fn follow(
     now: u64,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Followed, String> {
-    if cfg.repo != trust.repo() {
-        return Err(format!(
-            "INDEX_REPO `{}` is not the repository whose keys are compiled in (`{}`)",
-            cfg.repo,
-            trust.repo()
-        ));
-    }
+    check_repo(cfg, trust)?;
     let store = Store::new(&cfg.fonts_dir);
     let trust = trust
         .clone()
@@ -214,16 +253,22 @@ pub fn follow(
             match verified.filter(|v| current.as_deref() == Some(v.generation.as_str())) {
                 Some(Verified { issued, .. }) => {
                     log(&format!(
-                        "WARNING follow: {e}; keeping the generation built from the record issued {issued}"
+                        "WARNING follow: {}; keeping the generation built from the record issued {issued}",
+                        e.message
                     ));
                     Ok(Followed::Kept { issued })
                 }
-                None => Err(format!(
-                    "{e}; no generation built from a verified record to keep"
-                )),
+                None => Err(Failed {
+                    message: format!(
+                        "{}; no generation built from a verified record to keep",
+                        e.message
+                    ),
+                    ..e
+                }
+                .report()),
             }
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.report()),
     }
 }
 
@@ -268,7 +313,7 @@ fn follow_locked(
     fetch: &dyn Fetch,
     now: u64,
     log: &(dyn Fn(&str) + Sync),
-) -> Result<Followed, String> {
+) -> Result<Followed, Failed> {
     let store = Store::new(&cfg.fonts_dir);
     update_key_list(&store, trust, state, fetch, &cfg.repo, log)?;
     let keys = state.key_list().map(|k| k.value.clone());
@@ -293,7 +338,7 @@ fn follow_locked(
             Err(SignedError::NotSigned) if attempt == 1 => {
                 log("follow: the record's signature does not match it; fetching it again");
             }
-            Err(e) => return Err(format!("the latest record is refused: {e}")),
+            Err(e) => return Err(format!("the latest record is refused: {e}").into()),
         }
     };
     log(&format!(
@@ -318,6 +363,13 @@ fn follow_locked(
                 .refused_switch
                 .as_deref()
                 .unwrap_or("no generation")
+        )
+        .into());
+    }
+    if !manifest.failures.is_empty() {
+        log(&format!(
+            "WARNING {} failures: those indexes and files are left out of the generation",
+            manifest.failures.len()
         ));
     }
     *verified = store.current_generation().map(|generation| Verified {
@@ -325,8 +377,15 @@ fn follow_locked(
         issued: record.issued,
     });
     // The record was accepted against the saved state read under the lock this run still holds,
-    // so nothing newer was saved since.
-    write_pair(&saved_path(&store, SAVED_RECORD), &bytes, &signature)?;
+    // so nothing newer was saved since. `current` has moved by now: a failure to save is not a
+    // run that left everything as it was.
+    write_pair(&saved_path(&store, SAVED_RECORD), &bytes, &signature).map_err(|e| Failed {
+        message: format!(
+            "current now serves {}, but its record could not be saved ({e}); /v1/index-pin.json answers 404 until the next follow run",
+            record.commit
+        ),
+        switched: true,
+    })?;
     Ok(if accepted == Accepted::Newer || !manifest.unchanged {
         Followed::Moved {
             issued: record.issued,
@@ -405,7 +464,9 @@ pub fn record_head(bytes: &[u8]) -> Option<SignedRecord> {
 /// The `sync --follow` subcommand. Returns the process exit code: 0 when the mirror serves the
 /// newest record (already, or after moving to it), or with `--offline-ok` when it could not
 /// follow but `current` holds a generation built from a verified record; 1 when it could not
-/// follow (the generation and record in use stay); 2 for bad configuration.
+/// follow (the generation and record in use stay, unless only saving the record failed after
+/// `current` moved); 2 for bad configuration, including an `INDEX_REPO` that is not the
+/// repository whose keys are compiled in.
 pub fn main() -> i32 {
     let get = |k: &str| std::env::var(k).ok();
     let (cfg, options) =
@@ -416,6 +477,11 @@ pub fn main() -> i32 {
                 return 2;
             }
         };
+    let trust = Trust::compiled();
+    if let Err(e) = check_repo(&cfg, &trust) {
+        eprintln!("sync --follow: {e}");
+        return 2;
+    }
     let log = |line: &str| println!("{line}");
     let options = Options {
         offline_ok: std::env::args().any(|a| a == "--offline-ok"),
@@ -424,7 +490,7 @@ pub fn main() -> i32 {
     match follow(
         &cfg,
         &options,
-        &Trust::compiled(),
+        &trust,
         &crate::sync::HttpFetch::new(),
         unix_now(),
         &log,
@@ -442,7 +508,7 @@ pub fn main() -> i32 {
             0
         }
         Err(e) => {
-            println!("ERROR follow: {e}; the generation and record in use stay");
+            println!("ERROR follow: {e}");
             eprintln!("sync --follow: {e}");
             1
         }

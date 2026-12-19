@@ -8,7 +8,7 @@ use axum::http::{Request, StatusCode};
 use common::sign::{Key, REPO, record};
 use common::{Local, config, file_entry, fixture_from, serve};
 use craft_font_store::{SignedError, Trust};
-use font_preview_service::follow::{Followed, Options, follow, saved_record};
+use font_preview_service::follow::{Followed, Options, check_repo, follow, saved_record};
 use font_preview_service::server::{App, Config};
 use font_preview_service::store::Store;
 use font_preview_service::sync::{Fetch, run};
@@ -517,6 +517,85 @@ fn offline_ok_keeps_a_verified_generation_when_a_key_list_drops_its_record() {
     // The next run finds no verified record for the generation, so it fails.
     assert!(world.follow_trusting(&OFFLINE_OK, &trust).is_err());
     assert_eq!(world.current(), current);
+}
+
+#[test]
+fn a_record_that_cannot_be_saved_after_the_switch_says_current_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    let before = world.current();
+    world.publish_signed(&record(NEWER, world.newer_sha(), 2000));
+    // A directory where the saved record goes: the sync works, the save does not.
+    std::fs::create_dir(dir.path().join("index-pin.json.saved")).unwrap();
+
+    let err = world.follow(&Options::default()).unwrap_err();
+    assert!(err.contains("current now serves"), "{err}");
+    assert!(err.contains("could not be saved"), "{err}");
+    assert!(!err.contains("in use stay"), "{err}");
+    assert_ne!(world.current(), before, "current did move");
+    assert!(world.served().is_none());
+}
+
+#[test]
+fn another_index_repo_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    let mut cfg = world.config();
+    cfg.repo = "someone/else".into();
+    assert!(check_repo(&world.config(), &trust()).is_ok());
+    assert!(
+        check_repo(&cfg, &trust())
+            .unwrap_err()
+            .contains("INDEX_REPO")
+    );
+    assert!(follow(&cfg, &Options::default(), &trust(), &world, NOW, &|_| {}).is_err());
+}
+
+/// The release's files are served, but the file of BBH Bartle is not.
+struct WithoutBartle<'a>(&'a World);
+
+impl Fetch for WithoutBartle<'_> {
+    fn get_to(&self, url: &str, max: u64, sink: &mut dyn Write) -> Result<(), String> {
+        if url.contains("BBHBartle") {
+            return Err("HTTP 404".into());
+        }
+        self.0.get_to(url, max, sink)
+    }
+}
+
+#[test]
+fn a_generation_built_with_failures_is_logged_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    world.publish_signed(&record(NEWER, world.newer_sha(), 2000));
+    let mut cfg = world.config();
+    cfg.commit = PIN.into();
+    // One of the new index's two files: far above the default share that refuses a switch.
+    cfg.tuning.max_failed_percent = 60.0;
+
+    let lines = Mutex::new(Vec::<String>::new());
+    let log = |line: &str| lines.lock().unwrap().push(line.to_string());
+    let followed = follow(
+        &cfg,
+        &Options::default(),
+        &trust(),
+        &WithoutBartle(&world),
+        NOW,
+        &log,
+    );
+    assert!(
+        matches!(followed, Ok(Followed::Moved { .. })),
+        "{followed:?}"
+    );
+    assert!(
+        lines.lock().unwrap().iter().any(|l| l.starts_with(
+            "WARNING 1 failures: those indexes and files are left out of the generation"
+        )),
+        "{:?}",
+        lines.lock().unwrap()
+    );
 }
 
 #[test]
