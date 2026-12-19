@@ -155,6 +155,7 @@ Server variables:
 | `GET` | `/healthz` | `200 ok`. Liveness: it says nothing about whether a generation is loaded. |
 | `GET` | `/readyz` | `200 ready`, or `503` while shutting down or before a generation loads. |
 | `GET` | `/v1/manifest.json` | Generation name, index pin, face count and limits. |
+| `GET` | `/v1/index-pin.json`, `/v1/index-pin.json.sig` | The signed index record of the generation being served and its signature, as published; `404` until `sync --follow` has saved one for this generation. |
 | `GET` | `/v1/files/{sha256}` | The font file itself. |
 | `GET` | `/v1/licences/{sha256}` | The licence or notice file. |
 | `GET` | `/v1/faces/{sha256}/{inst}/sample-{hash}.woff2` | Precomputed sample subset; `hash` is the sample text's hash from `faces.json`. |
@@ -217,6 +218,53 @@ redistributing; `sync` mirrors them into `licences/` for the same reason.
 
 To change a pin, edit the `*_SHA` variables in the "Fetch font sources (pinned)"
 step of `.github/workflows/docker-publish.yml`.
+
+## Following the signed index
+
+`sync` syncs the index commit the deployment pins. `sync --follow` moves to the newest
+index on its own, so an index change needs no new pin and no manual sync:
+
+```sh
+FONTS_DIR=/data \
+INDEX_COMMIT=995ef2000a0159d70da245e22cfa0797a0756ae8 \
+INDEX_SHA256=743cfb4c57176befe8190108efcba43f315de33e747b15ec8694c0625a14c24f \
+INDEX_ISSUED=<issued of the pin's signed record, optional> \
+/font-preview-service sync --follow
+```
+
+`craft-font-index` publishes every index change as a signed record (`index-pin.json` and
+`index-pin.json.sig`, with the root-signed `index-keys.json` and `.sig` when one was issued;
+see its `docs/signing.md`). A follow run:
+
+1. fetches the record from `https://github.com/<INDEX_REPO>/releases/latest/download/` and
+   verifies it with craft-font-store, against the keys compiled into the build. A record whose
+   signature does not match the file (a release landed between the two requests) is fetched
+   once more;
+2. refuses a record whose `issued` is not above the one the volume serves, or is at or below
+   `INDEX_ISSUED`, the deployment pin's own record and the floor of a fresh volume (without it,
+   a fresh volume takes any record the keys sign);
+3. runs the same sync as above for the record's commit and `sources.json` hash, and switches
+   `current`;
+4. only then saves the record and its signature (`FONTS_DIR/index-pin.json.saved`).
+
+The server serves them at `/v1/index-pin.json` and `/v1/index-pin.json.sig` as the exact
+published bytes, and only while the generation it has loaded was built from that record's
+commit. Apps therefore adopt an index only after the mirror holds its files. Before the first
+record is saved, after a plain `sync` of another pin and after a rollback of `current`, both
+answer `404`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The mirror serves the newest record: it was already, or it was synced and switched to now. |
+| 1 | Following failed: no release or record, a bad signature, an older record, a missing file or a refused sync. `current` and the record being served are as before; the reason is the last log line (`ERROR follow: …`) and stderr. A scheduled run tries again at its next start. |
+| 2 | Bad configuration. |
+
+`sync --follow --offline-ok` (for an init container) exits 0 instead of 1 when the release cannot be reached (network error, timeout, 5xx, rate limit) and `current` was built from a verified saved record that is at or above `INDEX_ISSUED`: it logs a `WARNING` and keeps serving. A record that is reached but refused, or a volume without such a generation, still exits 1.
+
+`SYNC_KEEP_ON_FAILURE` does not apply: a scheduled run reports its failure. The service holds
+no private key and cannot forge a record. Run `sync --follow` on a schedule (for example
+hourly) instead of plain `sync`: a plain `sync` moves `current` back to the pin. After
+pinning a new commit by hand, set `INDEX_ISSUED` to its record's `issued`.
 
 ## Deployment
 

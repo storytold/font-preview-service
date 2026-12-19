@@ -39,6 +39,8 @@ The fonts live in `/var/lib/font-preview/fonts` (owner 65532, the container user
 
 `deploy` waits for `/healthz` (liveness) and then reports `/readyz`. A first deploy with an empty volume stays not ready until the first sync.
 
+`fps-sync` runs plain `sync`, which syncs the pinned index. To follow the signed index instead, run the same unit with `sync --follow` (see "Following the signed index" in the repository README); `INDEX_COMMIT` and `INDEX_SHA256` stay as the pin, and `INDEX_ISSUED` in `sync.env` can name the `issued` of the pin's signed record as the floor. Plain `sync` and `deploy.sh index` move `current` to the pin, and `/v1/index-pin.json` answers 404 until the next follow run.
+
 Pin a new index commit: edit `INDEX_COMMIT` and `INDEX_SHA256` in `versions.env` (for new hosts), then update live hosts:
 
 ```sh
