@@ -8,7 +8,9 @@ fn main() {
     {
         [] => font_preview_service::server::main(),
         ["sync"] => font_preview_service::sync::main(),
-        ["sync", "--follow"] => font_preview_service::follow::main(),
+        ["sync", "--follow"] | ["sync", "--follow", "--offline-ok"] => {
+            font_preview_service::follow::main()
+        }
         _ => {
             eprintln!(
                 "unknown command `{}`; use `sync`, `sync --follow` or no argument to run the server",

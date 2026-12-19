@@ -39,6 +39,10 @@ pub struct Options {
     /// seconds. A record at or below it is refused as older than the pin. Without it, a fresh
     /// volume accepts any record the keys sign.
     pub issued_floor: u64,
+    /// `--offline-ok`: when the release can't be reached (network error, timeout, 5xx, rate
+    /// limit) and `current` already holds a generation built from a verified record at or above
+    /// `issued_floor`, log a warning and succeed. A record that is reached but refused still fails.
+    pub offline_ok: bool,
 }
 
 impl Options {
@@ -49,13 +53,18 @@ impl Options {
                 .parse()
                 .map_err(|_| format!("INDEX_ISSUED `{v}` is not a number of Unix seconds"))?,
         };
-        Ok(Self { issued_floor })
+        Ok(Self {
+            issued_floor,
+            offline_ok: false,
+        })
     }
 }
 
 /// How a follow run ended without an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Followed {
+    /// The release could not be reached; the generation built from a verified record stays.
+    Offline { issued: u64 },
     /// The mirror already served the newest record.
     UpToDate { issued: u64 },
     /// A newer record was synced and `current` switched to it.
@@ -132,20 +141,56 @@ fn release_url(repo: &str, file: &str) -> String {
     format!("https://github.com/{repo}/releases/latest/download/{file}")
 }
 
+/// Why a follow run failed.
+enum Failure {
+    /// The release could not be reached: a network error, timeout, 5xx or rate limit.
+    Unreachable(String),
+    /// Anything else: nothing to follow, a refused record, a failed sync.
+    Refused(String),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Self::Refused(e)
+    }
+}
+
+impl Failure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Unreachable(e) | Self::Refused(e) => e,
+        }
+    }
+
+    /// A fetch error as `Fetch::get` words it: `HTTP <code>`, `timed out` or a transport error.
+    fn fetch(e: String) -> Self {
+        let code = e.rsplit("HTTP ").next().filter(|_| e.contains("HTTP "));
+        let code: Option<u16> = code.and_then(|c| c.trim().parse().ok());
+        match code {
+            Some(code) if code != 403 && code != 408 && code != 429 && code < 500 => {
+                Self::Refused(e)
+            }
+            _ => Self::Unreachable(e),
+        }
+    }
+}
+
 /// A file of the latest release with its signature: `None` when the release has no such file.
 fn fetch_signed(
     fetch: &dyn Fetch,
     repo: &str,
     name: &str,
     max: u64,
-) -> Result<Option<Signed>, String> {
+) -> Result<Option<Signed>, Failure> {
     let get = |file: &str, max: u64| {
         let url = release_url(repo, file);
-        fetch.get(&url, max).map_err(|e| format!("{url}: {e}"))
+        fetch
+            .get(&url, max)
+            .map_err(|e| Failure::fetch(format!("{url}: {e}")))
     };
     let bytes = match get(name, max) {
         Ok(bytes) => bytes,
-        Err(e) if e.ends_with("HTTP 404") => return Ok(None),
+        Err(Failure::Refused(e)) if e.ends_with("HTTP 404") => return Ok(None),
         Err(e) => return Err(e),
     };
     let signature = get(
@@ -172,12 +217,63 @@ pub fn follow(
     now: u64,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Followed, String> {
+    match follow_online(cfg, options, trust, fetch, now, log) {
+        Ok(followed) => Ok(followed),
+        Err(Failure::Unreachable(e)) if options.offline_ok => {
+            match verified_current(cfg, options, trust, log) {
+                Some(issued) => {
+                    log(&format!(
+                        "WARNING follow: {e}; keeping the generation built from the record issued {issued}"
+                    ));
+                    Ok(Followed::Offline { issued })
+                }
+                None => Err(format!(
+                    "{e}; no generation built from a verified record to keep"
+                )),
+            }
+        }
+        Err(e) => Err(e.message().to_owned()),
+    }
+}
+
+/// The `issued` of the saved record when `current` was built from it and it is not below the
+/// pin's floor.
+fn verified_current(
+    cfg: &Config,
+    options: &Options,
+    trust: &Trust,
+    log: &(dyn Fn(&str) + Sync),
+) -> Option<u64> {
+    let store = Store::new(&cfg.fonts_dir);
+    let trust = trust
+        .clone()
+        .with_floor(options.issued_floor.max(trust.floor()));
+    let (state, _) = saved_state(&store, &trust);
+    let record = &state.record()?.value;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.current_manifest_path()).ok()?).ok()?;
+    let built_from = manifest["index_commit"] == record.commit.as_str()
+        && manifest["sources_sha256"] == record.sources_sha256.as_str();
+    if !built_from {
+        log("follow: current was not built from the saved record");
+    }
+    (built_from && record.issued >= options.issued_floor).then_some(record.issued)
+}
+
+fn follow_online(
+    cfg: &Config,
+    options: &Options,
+    trust: &Trust,
+    fetch: &dyn Fetch,
+    now: u64,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<Followed, Failure> {
     if cfg.repo != trust.repo() {
-        return Err(format!(
+        return Err(Failure::Refused(format!(
             "INDEX_REPO `{}` is not the repository whose keys are compiled in (`{}`)",
             cfg.repo,
             trust.repo()
-        ));
+        )));
     }
     let store = Store::new(&cfg.fonts_dir);
     let trust = trust
@@ -211,7 +307,7 @@ pub fn follow(
             Err(SignedError::NotSigned) if attempt == 1 => {
                 log("follow: the record's signature does not match it; fetching it again");
             }
-            Err(e) => return Err(format!("the latest record is refused: {e}")),
+            Err(e) => return Err(format!("the latest record is refused: {e}").into()),
         }
     };
     log(&format!(
@@ -229,14 +325,14 @@ pub fn follow(
     let manifest =
         run(&target, fetch, log).map_err(|e| format!("syncing {}: {e}", record.commit))?;
     if !manifest.serving() {
-        return Err(format!(
+        return Err(Failure::Refused(format!(
             "syncing {}: {}; `current` is unchanged",
             record.commit,
             manifest
                 .refused_switch
                 .as_deref()
                 .unwrap_or("no generation")
-        ));
+        )));
     }
     save_record(&store, &trust, &bytes, &signature, now, log)?;
     Ok(if accepted == Accepted::Newer || !manifest.unchanged {
@@ -260,7 +356,7 @@ fn update_key_list(
     fetch: &dyn Fetch,
     repo: &str,
     log: &(dyn Fn(&str) + Sync),
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let Some((bytes, signature)) = fetch_signed(fetch, repo, KEY_LIST, MAX_KEY_LIST_BYTES as u64)?
     else {
         return Ok(());
@@ -345,6 +441,10 @@ pub fn main() -> i32 {
             }
         };
     let log = |line: &str| println!("{line}");
+    let options = Options {
+        offline_ok: std::env::args().any(|a| a == "--offline-ok"),
+        ..options
+    };
     match follow(
         &cfg,
         &options,
@@ -353,6 +453,10 @@ pub fn main() -> i32 {
         unix_now(),
         &log,
     ) {
+        Ok(Followed::Offline { issued }) => {
+            println!("follow: release not reachable; serving the record issued {issued}");
+            0
+        }
         Ok(Followed::UpToDate { issued }) => {
             println!("follow: up to date (record issued {issued})");
             0

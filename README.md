@@ -259,6 +259,8 @@ answer `404`.
 | 1 | Following failed: no release or record, a bad signature, an older record, a missing file or a refused sync. `current` and the record being served are as before; the reason is the last log line (`ERROR follow: …`) and stderr. A scheduled run tries again at its next start. |
 | 2 | Bad configuration. |
 
+`sync --follow --offline-ok` (for an init container) exits 0 instead of 1 when the release cannot be reached (network error, timeout, 5xx, rate limit) and `current` was built from a verified saved record that is at or above `INDEX_ISSUED`: it logs a `WARNING` and keeps serving. A record that is reached but refused, or a volume without such a generation, still exits 1.
+
 `SYNC_KEEP_ON_FAILURE` does not apply: a scheduled run reports its failure. The service holds
 no private key and cannot forge a record. Run `sync --follow` on a schedule (for example
 hourly) instead of plain `sync`: a plain `sync` moves `current` back to the pin. After

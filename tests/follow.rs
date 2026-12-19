@@ -65,6 +65,8 @@ struct World {
     release: Mutex<HashMap<String, Vec<u8>>>,
     /// Served once instead of the release's `index-pin.json.sig`.
     stale_signature: Mutex<Option<Vec<u8>>>,
+    /// The release answers 503.
+    down: std::sync::atomic::AtomicBool,
     /// Whether the volume held a served record when the newer index was first read.
     saved_when_syncing: Mutex<Vec<bool>>,
     volume: std::path::PathBuf,
@@ -79,6 +81,7 @@ impl World {
             newer: (Local(pb), b.sources_sha256),
             release: Mutex::default(),
             stale_signature: Mutex::default(),
+            down: std::sync::atomic::AtomicBool::new(false),
             saved_when_syncing: Mutex::default(),
             volume: volume.to_path_buf(),
         }
@@ -127,6 +130,9 @@ impl Fetch for World {
         if let Some(name) = url.strip_prefix(&format!(
             "https://github.com/{REPO}/releases/latest/download/"
         )) {
+            if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("HTTP 503".into());
+            }
             if name == "index-pin.json.sig"
                 && let Some(stale) = self.stale_signature.lock().unwrap().take()
             {
@@ -191,7 +197,12 @@ async fn a_newer_record_syncs_switches_and_only_then_is_served() {
     assert_ne!(world.current(), before, "current moved to a new generation");
     assert!(world.current().contains(NEWER));
     assert!(
-        !world.saved_when_syncing.lock().unwrap().iter().any(|saved| *saved),
+        !world
+            .saved_when_syncing
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|saved| *saved),
         "the record was not served while its files were synced"
     );
     assert_eq!(world.served().unwrap(), newer);
@@ -308,9 +319,23 @@ fn an_older_record_or_one_below_the_pin_is_refused() {
     volume_on_the_pin(&world);
     let before = world.current();
     world.publish_signed(&record(NEWER, world.newer_sha(), 1500));
-    assert!(world.follow(&Options { issued_floor: 2000 }).is_err());
+    assert!(
+        world
+            .follow(&Options {
+                issued_floor: 2000,
+                ..Options::default()
+            })
+            .is_err()
+    );
     assert_kept(&world, &before, None);
-    assert!(world.follow(&Options { issued_floor: 1499 }).is_ok());
+    assert!(
+        world
+            .follow(&Options {
+                issued_floor: 1499,
+                ..Options::default()
+            })
+            .is_ok()
+    );
 }
 
 #[test]
@@ -369,4 +394,55 @@ fn options_read_the_pin_floor() {
         1_766_150_000
     );
     assert!(Options::from_lookup(get("yesterday")).is_err());
+}
+
+const OFFLINE_OK: Options = Options {
+    issued_floor: 0,
+    offline_ok: true,
+};
+
+#[test]
+fn an_unreachable_release_keeps_a_generation_built_from_a_verified_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    volume_on_the_pin(&world);
+    let (current, newer) = followed_newer(&world);
+    world.down.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert!(world.follow(&Options::default()).is_err(), "off by default");
+    assert_eq!(
+        world.follow(&OFFLINE_OK).unwrap(),
+        Followed::Offline { issued: 2000 }
+    );
+    assert_kept(&world, &current, Some(&newer));
+
+    // A floor above the record: the generation is not at or above the pin.
+    let above = Options {
+        issued_floor: 2500,
+        ..OFFLINE_OK
+    };
+    assert!(world.follow(&above).is_err());
+}
+
+#[test]
+fn an_unreachable_release_without_a_verified_generation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new(dir.path());
+    world.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(world.follow(&OFFLINE_OK).is_err(), "no current");
+
+    // A generation from the plain pin has no verified record.
+    world
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    volume_on_the_pin(&world);
+    world.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(world.follow(&OFFLINE_OK).is_err());
+
+    // A reachable release that refuses the record still fails.
+    world
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    world.publish(&record(NEWER, world.newer_sha(), 2000), &keys().1);
+    assert!(world.follow(&OFFLINE_OK).is_err());
 }
