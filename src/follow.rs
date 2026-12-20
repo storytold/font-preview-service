@@ -19,7 +19,7 @@ use crate::store::Store;
 use crate::sync::{Config, Fetch, lock, run_locked};
 use craft_font_store::{
     Accepted, KEY_LIST, MAX_ENVELOPE_BYTES, MAX_KEY_LIST_BYTES, MAX_RECORD_BYTES, PIN_RECORD,
-    SIGNATURE_SUFFIX, SignedError, SignedIndex, SignedRecord, Trust,
+    SIGNATURE_SUFFIX, SignedError, SignedIndex, Trust,
 };
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
@@ -434,6 +434,8 @@ fn update_key_list(
                     .map_err(|e| format!("removing {}: {e}", path.display()))?;
             }
         }
+        // A kind of acceptance this build doesn't know changes nothing it saves.
+        Ok(_) => {}
         Err(e) => log(&format!(
             "WARNING follow: the key list is refused ({e}); the saved one stays in force"
         )),
@@ -442,23 +444,15 @@ fn update_key_list(
 }
 
 /// The `record` fields the server compares with its generation.
-pub fn record_head(bytes: &[u8]) -> Option<SignedRecord> {
-    #[derive(Deserialize)]
-    struct Head {
-        repo: String,
-        commit: String,
-        sources_sha256: String,
-        issued: u64,
-        reader: String,
-    }
-    let h: Head = serde_json::from_slice(bytes).ok()?;
-    Some(SignedRecord {
-        repo: h.repo,
-        commit: h.commit,
-        sources_sha256: h.sources_sha256,
-        issued: h.issued,
-        reader: h.reader,
-    })
+#[derive(Debug, Deserialize)]
+pub struct RecordHead {
+    pub commit: String,
+    pub sources_sha256: String,
+}
+
+/// Reads [`RecordHead`] from a saved record's bytes; the caller verified them when they were saved.
+pub fn record_head(bytes: &[u8]) -> Option<RecordHead> {
+    serde_json::from_slice(bytes).ok()
 }
 
 /// The `sync --follow` subcommand. Returns the process exit code: 0 when the mirror serves the
