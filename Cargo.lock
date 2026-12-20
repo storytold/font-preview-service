@@ -327,16 +327,17 @@ dependencies = [
 [[package]]
 name = "craft-atomic"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0e86b57f7534250b95334992405fffc9f300356a#0e86b57f7534250b95334992405fffc9f300356a"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
 dependencies = [
  "rustix",
+ "sha2 0.10.9",
  "winapi-util",
 ]
 
 [[package]]
 name = "craft-font-catalog"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0e86b57f7534250b95334992405fffc9f300356a#0e86b57f7534250b95334992405fffc9f300356a"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
 dependencies = [
  "craft-font-os-windows",
  "encoding_rs",
@@ -351,9 +352,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-font-info"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
+dependencies = [
+ "skrifa 0.47.0",
+]
+
+[[package]]
 name = "craft-font-os-windows"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0e86b57f7534250b95334992405fffc9f300356a#0e86b57f7534250b95334992405fffc9f300356a"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
 dependencies = [
  "windows",
  "windows-registry",
@@ -363,13 +372,14 @@ dependencies = [
 [[package]]
 name = "craft-font-store"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0e86b57f7534250b95334992405fffc9f300356a#0e86b57f7534250b95334992405fffc9f300356a"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
 dependencies = [
  "base64 0.22.1",
  "brotli-decompressor 5.0.3",
  "cap-primitives",
  "craft-atomic",
  "craft-font-catalog",
+ "craft-font-info",
  "craft-font-os-windows",
  "craft-zip",
  "flate2",
@@ -391,7 +401,7 @@ dependencies = [
 [[package]]
 name = "craft-zip"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0e86b57f7534250b95334992405fffc9f300356a#0e86b57f7534250b95334992405fffc9f300356a"
+source = "git+https://github.com/storytold/craft-libs?rev=8df129e467ff957bc4f6a9b12e0868e16c3bd301#8df129e467ff957bc4f6a9b12e0868e16c3bd301"
 dependencies = [
  "flate2",
  "thiserror",
