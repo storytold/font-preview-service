@@ -302,6 +302,60 @@ async fn on_demand_limits_answer_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_subset_queue_up_to_usize_max_starts() {
+    for rate in [0.0, 50.0] {
+        let mut cfg = Config::new(volume());
+        cfg.rate_per_s = rate;
+        cfg.queue = usize::MAX;
+        assert!(App::new(cfg).is_ok(), "ONDEMAND_RATE={rate}");
+    }
+}
+
+#[tokio::test]
+async fn one_client_cannot_fill_the_subset_queue() {
+    let mut cfg = Config::new(volume());
+    cfg.concurrency = 1;
+    cfg.queue = 2;
+    cfg.client_ip_header = Some("x-forwarded-for".parse().unwrap());
+    let app = app_with(cfg);
+    // A subset for someone else holds the only slot, so the requests below wait in the queue.
+    let held = app.gate().try_acquire().unwrap();
+    let send = |ip: &str, codepoints: &str| {
+        let req = Request::builder()
+            .uri(face_url(ABEEZEE, "list", &format!("u/{codepoints}.woff2")))
+            .header("x-forwarded-for", ip)
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        tokio::spawn(async move { app.router().oneshot(req).await.unwrap().status() })
+    };
+    // Lets the spawned requests run until they wait for a slot.
+    let settle = || async {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let first = send("192.0.2.1", "41-43");
+    settle().await;
+    let second = send("192.0.2.1", "44-46");
+    settle().await;
+    let other = send("192.0.2.2", "47-49");
+    settle().await;
+    drop(held);
+    assert_eq!(
+        other.await.unwrap(),
+        200,
+        "another client still finds a place in the queue"
+    );
+    assert_eq!(
+        second.await.unwrap(),
+        429,
+        "the first client already holds its share"
+    );
+    assert_eq!(first.await.unwrap(), 200);
+}
+
+#[tokio::test]
 async fn files_and_licences_are_mirrored() {
     let app = app();
     let url = format!("/v1/files/{}", sha(ABEEZEE));
