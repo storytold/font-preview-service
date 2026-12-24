@@ -980,8 +980,17 @@ pub fn run(
     fetch: &dyn Fetch,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Manifest, String> {
+    let _lock = lock(&Store::new(&cfg.fonts_dir), log)?;
+    run_locked(cfg, fetch, log)
+}
+
+/// [`run`] for a caller that already holds the sync [`lock`] on `cfg.fonts_dir`.
+pub(crate) fn run_locked(
+    cfg: &Config,
+    fetch: &dyn Fetch,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<Manifest, String> {
     let store = Store::new(&cfg.fonts_dir);
-    let _lock = lock(&store, log)?;
     store.remove_stale_tmp();
     for problem in store.remove_incomplete_generations() {
         log(&format!("WARNING {problem}"));
@@ -1315,7 +1324,7 @@ const KEPT_GENERATIONS: usize = 2;
 
 /// Takes an exclusive lock on `FONTS_DIR/.sync.lock`, waiting for another sync to release it, and
 /// holds it until the returned file is dropped.
-fn lock(store: &Store, log: &(dyn Fn(&str) + Sync)) -> Result<std::fs::File, String> {
+pub(crate) fn lock(store: &Store, log: &(dyn Fn(&str) + Sync)) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(store.root())
         .map_err(|e| format!("creating {}: {e}", store.root().display()))?;
     let path = store.root().join(".sync.lock");

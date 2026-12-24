@@ -158,6 +158,19 @@ impl App {
             .clone()
     }
 
+    /// The signed index record and its signature `sync --follow` saved, when they belong to the
+    /// generation being served: the same index commit and `sources.json`. A record the volume
+    /// holds for another generation (a rollback, or a plain `sync` of an older pin) is not served,
+    /// so apps never learn of an index before this server holds its files.
+    pub fn signed_pin(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let generation = self.generation()?;
+        let (bytes, signature) = crate::follow::saved_record(&self.store)?;
+        let record = crate::follow::record_head(&bytes)?;
+        (record.commit == generation.index_commit
+            && record.sources_sha256 == generation.sources_sha256)
+            .then_some((bytes, signature))
+    }
+
     /// The subsetting slots of the on-demand routes.
     pub fn gate(&self) -> &Gate {
         &self.gate

@@ -8,8 +8,8 @@ members = ["crates/harfbuzz-subset-sys"]
 
 [dependencies]
 axum = "0.8.9"
-craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "4c6975ccbbecc5ce888e0423778aca5dc0fe36b1" }
-craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "4c6975ccbbecc5ce888e0423778aca5dc0fe36b1" }
+craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "8df129e467ff957bc4f6a9b12e0868e16c3bd301" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "8df129e467ff957bc4f6a9b12e0868e16c3bd301" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 harfbuzz-subset-sys = { path = "crates/harfbuzz-subset-sys" }
 http-body = "1.0.1"
@@ -32,9 +32,22 @@ write-fonts = { version = "0.56.0", features = ["read"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 tempfile = "3"
+base64 = "0.22"
+rand = "0.10"
+slh-dsa = "0.2"
 wuff = "0.2.9"
 
 [lints.clippy]
 cognitive_complexity = "deny"
 too_many_arguments = "deny"
 wildcard_imports = "deny"
+
+# Tests sign and verify records with SLH-DSA, which takes seconds per signature unoptimised.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
