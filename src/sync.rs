@@ -1003,7 +1003,12 @@ pub(crate) fn run_locked(
         match store.remove(sha) {
             Ok(true) => removed_deleted += 1,
             Ok(false) => {}
-            Err(e) => warnings.push(format!("deleting {sha}: {e}")),
+            Err(e) => {
+                // Logged here too: a run that fails later returns no manifest to carry it.
+                let warning = format!("deleting {sha}: {e}");
+                log(&format!("WARNING {warning}"));
+                warnings.push(warning);
+            }
         }
     }
     log(&format!(
@@ -1651,5 +1656,27 @@ mod tests {
         assert!(!store.path(Kind::File, &sha).exists());
         let on_volume = std::fs::read(store.removed_path()).unwrap();
         assert_eq!(removed::parse(&on_volume).unwrap(), BTreeSet::from([sha]));
+    }
+
+    #[test]
+    fn failed_takedown_deletion_is_logged_when_sources_json_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let sha = sha256_hex(b"taken down");
+        // A directory where the blob should be: removing it as a file fails.
+        std::fs::create_dir_all(store.path(Kind::File, &sha)).unwrap();
+        let mut pairs = good();
+        pairs.retain(|(k, _)| *k != "FONTS_DIR");
+        pairs.push(("FONTS_DIR", dir.path().to_str().unwrap().to_string()));
+        let cfg = lookup(&pairs).unwrap();
+        let lines = Mutex::new(Vec::new());
+
+        let result = run(&cfg, &OnlyRemoved(format!("[\"{sha}\"]")), &|line: &str| {
+            lines.lock().unwrap().push(line.to_string());
+        });
+
+        assert!(result.is_err());
+        let warning = format!("WARNING deleting {sha}:");
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with(&warning)));
     }
 }
