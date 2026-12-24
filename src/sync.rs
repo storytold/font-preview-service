@@ -1670,13 +1670,13 @@ mod tests {
         pairs.push(("FONTS_DIR", dir.path().to_str().unwrap().to_string()));
         let cfg = lookup(&pairs).unwrap();
         let lines = Mutex::new(Vec::new());
+        let log = |line: &str| lines.lock().unwrap().push(line.to_string());
 
-        let result = run(&cfg, &OnlyRemoved(format!("[\"{sha}\"]")), &|line: &str| {
-            lines.lock().unwrap().push(line.to_string());
-        });
+        let result = run(&cfg, &OnlyRemoved(format!("[\"{sha}\"]")), &log);
 
         assert!(result.is_err());
         let warning = format!("WARNING deleting {sha}:");
-        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with(&warning)));
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.iter().any(|l| l.starts_with(&warning)));
     }
 }
