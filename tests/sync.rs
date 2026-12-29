@@ -115,7 +115,7 @@ fn sync_reports_a_file_no_mirror_has() {
 }
 
 #[test]
-fn a_failed_fetch_run_leaves_current_unchanged() {
+fn a_file_that_cannot_be_fetched_is_left_out_of_the_new_generation() {
     let fx = fixture();
     let port = serve(fx.server.clone());
     let dir = tempfile::tempdir().unwrap();
@@ -123,8 +123,8 @@ fn a_failed_fetch_run_leaves_current_unchanged() {
     run(&cfg, &Local(port), &|_| {}).unwrap();
     let store = Store::new(dir.path());
     let before = store.current_generation().unwrap();
-    let good = std::fs::read(store.current_manifest_path()).unwrap();
 
+    // The volume lost BBH Bartle and no mirror has it any more.
     let mut broken = fixture();
     Arc::get_mut(&mut broken.server)
         .unwrap()
@@ -132,21 +132,24 @@ fn a_failed_fetch_run_leaves_current_unchanged() {
         .remove("ofl/bbhbartle/BBHBartle-Regular.ttf");
     std::fs::remove_file(store.path(Kind::File, &sha256_hex(BARTLE))).unwrap();
     let port = serve(broken.server.clone());
-    let m = run(
-        &config(dir.path(), &broken.sources_sha256),
-        &Local(port),
-        &|_| {},
+    // One of this fixture's two files: far above the default share that refuses a switch.
+    let mut cfg = config(dir.path(), &broken.sources_sha256);
+    cfg.tuning.max_failed_percent = 60.0;
+    let m = run(&cfg, &Local(port), &|_| {}).unwrap();
+    assert_eq!(m.totals.failed, 1);
+    assert!(!m.succeeded(), "the failure is still reported");
+    let name = m.generation.expect("the rest is built");
+    assert_ne!(name, before);
+    assert_eq!(store.current_generation().unwrap(), name);
+    let faces: Value = serde_json::from_slice(
+        &std::fs::read(store.generation_dir(&name).join("faces.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(m.totals.failed, 1);
-    assert!(m.generation.is_none() && m.precompute.is_none());
-    assert_eq!(store.current_generation().unwrap(), before);
-    assert_eq!(std::fs::read(store.current_manifest_path()).unwrap(), good);
-    assert!(
-        !store.generation_dir(&format!("gen-{}-2", COMMIT)).exists(),
-        "no generation is built"
-    );
-    let failed: Value =
-        serde_json::from_slice(&std::fs::read(store.failed_manifest_path()).unwrap()).unwrap();
-    assert_eq!(failed["totals"]["failed"], 1);
+    assert!(faces["faces"].get(sha256_hex(ABEEZEE)).is_some());
+    assert!(faces["faces"].get(sha256_hex(BARTLE)).is_none());
+    let on_disk: Value = serde_json::from_slice(
+        &std::fs::read(store.generation_dir(&name).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(on_disk["totals"]["failed"], 1);
 }

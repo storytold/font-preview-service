@@ -39,6 +39,8 @@ The fonts live in `/var/lib/font-preview/fonts` (owner 65532, the container user
 
 `deploy` waits for `/healthz` (liveness) and then reports `/readyz`. A first deploy with an empty volume stays not ready until the first sync.
 
+`fps-sync` runs plain `sync`, which syncs the pinned index. To follow the signed index instead, run the same unit with `sync --follow` (see "Following the signed index" in the repository README); `INDEX_COMMIT` and `INDEX_SHA256` stay as the pin, and `INDEX_ISSUED` in `sync.env` can name the `issued` of the pin's signed record as the floor. Plain `sync` and `deploy.sh index` move `current` to the pin, and `/v1/index-pin.json` answers 404 until the next follow run.
+
 Pin a new index commit: edit `INDEX_COMMIT` and `INDEX_SHA256` in `versions.env` (for new hosts), then update live hosts:
 
 ```sh
@@ -94,9 +96,11 @@ The Dockerfile takes the base images as build arguments:
 
 | Argument | Default | Notes |
 |---|---|---|
-| `BUILD_IMAGE` | `rust:1-bookworm` | Needs g++: the build compiles HarfBuzz (C++). |
-| `RUNTIME_IMAGE` | `dhi.io/rust:1` | Needs glibc at least as new as the build image's (Debian 12 here) and libgcc_s. `gcr.io/distroless/cc-debian12:nonroot` works for test builds. |
+| `BUILD_IMAGE` | `dhi.io/rust:1.100.1-debian13-dev@sha256:…` | Needs g++: the build compiles HarfBuzz (C++). |
+| `RUNTIME_IMAGE` | `dhi.io/rust:1.100.1-debian13@sha256:…` | Needs glibc at least as new as the build image's (Debian 13 here) and libgcc_s. `gcr.io/distroless/cc-debian13:nonroot` works for test builds. |
+
+Both defaults are pinned by digest in the `Dockerfile` and are the same Rust release; bump them together. Pulling them needs `docker login dhi.io`.
 
 ```sh
-docker build --build-arg RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot -t font-preview-service:test .
+docker build --build-arg RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot -t font-preview-service:test .
 ```

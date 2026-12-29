@@ -41,6 +41,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/v1/manifest.json", get(manifest))
+        .route("/v1/index-pin.json", get(index_pin))
+        .route("/v1/index-pin.json.sig", get(index_pin_signature))
         .route("/v1/files/{sha256}", get(file))
         .route("/v1/licences/{sha256}", get(licence))
         .route("/v1/faces/{sha256}/{inst}/sample-{file}", get(sample))
@@ -96,6 +98,10 @@ fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not found\n")
 }
 
+fn gone() -> Response {
+    error(StatusCode::GONE, "gone: the mirror took this file down\n")
+}
+
 fn busy() -> Response {
     let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "busy\n");
     r.headers_mut()
@@ -138,6 +144,34 @@ async fn manifest(State(app): AppState) -> Response {
         generation.manifest.clone(),
     )
         .into_response()
+}
+
+/// The signed record of the index this server serves (see [`App::signed_pin`]), as the exact bytes
+/// that were signed. Not cached for long: a new record follows a sync.
+fn signed_pin_response(app: &App, signature: bool) -> Response {
+    let Some((record, envelope)) = app.signed_pin() else {
+        return not_found();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "max-age=60"),
+        ],
+        if signature { envelope } else { record },
+    )
+        .into_response()
+}
+
+async fn index_pin(State(app): AppState) -> Response {
+    tokio::task::spawn_blocking(move || signed_pin_response(&app, false))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"))
+}
+
+async fn index_pin_signature(State(app): AppState) -> Response {
+    tokio::task::spawn_blocking(move || signed_pin_response(&app, true))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"))
 }
 
 /// Whether `If-None-Match` names `etag` (weak comparison, as RFC 9110 asks for this header).
@@ -295,6 +329,9 @@ async fn face(app: Arc<App>, sha: String, inst: String, want: Want, req: Parts) 
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if app.is_removed(&generation, &sha) {
+        return gone();
+    }
     let Some(face) = generation.faces.get(&sha) else {
         return not_found();
     };
@@ -443,6 +480,9 @@ async fn licence(State(app): AppState, Path(sha): Path<String>, req: Parts) -> R
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if app.is_removed(&generation, &sha) {
+        return gone();
+    }
     if !generation.licences.contains(&sha) {
         return not_found();
     }
@@ -499,6 +539,9 @@ async fn file(State(app): AppState, Path(sha): Path<String>, req: Parts) -> Resp
     let Some(generation) = app.generation() else {
         return not_ready();
     };
+    if app.is_removed(&generation, &sha) {
+        return gone();
+    }
     let Some(size) = generation.faces.get(&sha).map(|face| face.size) else {
         return not_found();
     };
@@ -576,6 +619,8 @@ async fn send_file(app: &App, sha: &str, etag: String, headers: &HeaderMap) -> R
                 .insert(header::CONTENT_LENGTH, len.into());
             response
         }
+        // Taken down by a sync whose generation this server has not loaded yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => not_found(),
         Err(e) => {
             eprintln!("reading file {sha}: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "read failed\n")

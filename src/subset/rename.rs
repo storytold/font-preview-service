@@ -22,6 +22,10 @@ pub enum Licence {
     Ufl,
     /// Apache 2.0.
     Apache,
+    /// A permissive licence that allows a renamed derivative (MIT, CC0, CC BY and others), with
+    /// names it forbids a modified version to carry (Bitstream Vera and DejaVu: `Bitstream`,
+    /// `Vera`).
+    Permissive { reserved_names: Vec<String> },
 }
 
 /// What renaming needs to know about the upstream font.
@@ -158,7 +162,7 @@ fn style_part(old: &str, banned: &Banned) -> Option<String> {
 fn new_names(font: &FontRef, name: &Name, naming: &Naming) -> Result<NewNames, Error> {
     let n = naming.number();
     let reserved: Vec<&str> = match &naming.licence {
-        Licence::Ofl { reserved_names } => reserved_names
+        Licence::Ofl { reserved_names } | Licence::Permissive { reserved_names } => reserved_names
             .iter()
             .flat_map(|s| words(s).chain([s.as_str()]))
             .collect(),
