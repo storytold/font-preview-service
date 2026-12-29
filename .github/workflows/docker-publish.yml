@@ -50,3 +50,5 @@ jobs:
         git -C fonts-src/noto-cjk sparse-checkout set --no-cone /Sans/OTF/ /Sans/LICENSE
         git -C fonts-src/noto-cjk checkout --detach "$NOTO_CJK_SHA"
         rm -rf fonts-src/*/.git
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
