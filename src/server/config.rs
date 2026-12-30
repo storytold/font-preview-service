@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// | `ONDEMAND_RATE` | 50 | per-IP token refill per second on on-demand routes; 0 turns the limit off |
 /// | `ONDEMAND_BURST` | 200 | per-IP bucket size |
 /// | `ONDEMAND_CONCURRENCY` | available parallelism | subsets computed at once |
-/// | `ONDEMAND_QUEUE` | 4 × concurrency | requests that may wait for a slot; beyond it, 503 |
+/// | `ONDEMAND_QUEUE` | 4 × concurrency | requests that may wait for a slot; beyond it, 503; one client holds at most half of the slots and queue together, beyond that 429 |
 /// | `FACE_CACHE` | 500 | font files the subsetter keeps in memory (each at most 64 MB) |
 /// | `FACE_CACHE_MB` | 256 | summed size of those font files |
 /// | `RESPONSE_CACHE_MB` | 256 | on-demand results |

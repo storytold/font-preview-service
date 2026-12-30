@@ -148,6 +148,63 @@ impl Gate {
     }
 }
 
+/// Subsets each client has running or waiting for a slot. A client holds at most half of the
+/// gate's places (slots plus queue), so a burst from one client cannot fill them all and turn
+/// every other client away with 503.
+pub struct PerClient {
+    cap: usize,
+    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl PerClient {
+    /// `places` is the gate's concurrency plus its queue; `None` turns the share off.
+    pub fn new(places: Option<usize>) -> Self {
+        Self {
+            cap: places.map_or(usize::MAX, |p| (p / 2).max(1)),
+            held: Arc::default(),
+        }
+    }
+
+    /// A place for `ip` until the returned value is dropped, or `None` when the client already
+    /// holds its share.
+    pub fn enter(&self, ip: IpAddr) -> Option<ClientPlace> {
+        let key = key(ip);
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = held.entry(key).or_insert(0);
+        if *n >= self.cap {
+            return None;
+        }
+        *n += 1;
+        Some(ClientPlace {
+            held: self.held.clone(),
+            key,
+        })
+    }
+}
+
+pub struct ClientPlace {
+    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    key: IpAddr,
+}
+
+impl Drop for ClientPlace {
+    fn drop(&mut self) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
 struct Waiting<'a>(&'a AtomicUsize);
 
 impl Drop for Waiting<'_> {
